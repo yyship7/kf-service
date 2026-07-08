@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# 环境与密钥（绝不入库）
+.env
+*.key
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+
+# 日志
+*.log

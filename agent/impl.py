@@ -1,0 +1,91 @@
+"""agent.impl — 自建智能体实现（唯一允许 import LLM SDK 的文件，RULE-6）。
+
+知识库策略(demo)：把 knowledge/ 下的知识全量拼进 system prompt，不做 RAG。
+打标策略：一次 LLM 调用同时产出回复与标签，解析进 StandardReply.meta。
+
+M0：为免依赖 LLM key，默认走规则桩(_rule_based)可离线跑通主干；
+    填了 LLM_API_KEY 则走真实 LLM(_llm_based)。M1 完善 prompt 与解析。
+"""
+from __future__ import annotations
+
+import os
+import json
+from pathlib import Path
+from typing import List
+
+from core.models import StandardMessage, StandardReply, ReplyMeta, MsgType, ModelInfo
+
+_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "system.txt"
+_KNOWLEDGE_DIR = Path(__file__).parent.parent / "knowledge"
+
+
+class SelfHostedAgent:
+    """实现 AgentInterface 协议。"""
+
+    def __init__(self):
+        self.model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        self.api_key = os.getenv("LLM_API_KEY", "")
+        self.base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1")
+        self._system_prompt = self._build_system_prompt()
+
+    def _build_system_prompt(self) -> str:
+        base = _PROMPT_PATH.read_text(encoding="utf-8") if _PROMPT_PATH.exists() else ""
+        # 知识全量塞入（demo 不做 RAG）
+        knowledge = ""
+        if _KNOWLEDGE_DIR.exists():
+            for f in sorted(_KNOWLEDGE_DIR.glob("*.md")):
+                knowledge += f"\n\n# {f.stem}\n{f.read_text(encoding='utf-8')}"
+        return base + ("\n\n== 知识库 ==" + knowledge if knowledge else "")
+
+    async def handle(self, msg: StandardMessage) -> StandardReply:
+        if self.api_key:
+            return await self._llm_based(msg)
+        return self._rule_based(msg)
+
+    def _rule_based(self, msg: StandardMessage) -> StandardReply:
+        """M0 离线桩：靠关键词给出回复与标签，验证主干贯通。"""
+        text = msg.content
+        if "退货" in text or "退款" in text:
+            return StandardReply(
+                session_id=msg.session_id, content="退货需转人工客服为您处理，正在为您接入。",
+                need_human=True,
+                meta=ReplyMeta(intent="退货", confidence=0.9, is_fallback=False))
+        if "发货" in text:
+            return StandardReply(
+                session_id=msg.session_id, content="正常情况下付款后 48 小时内发货。",
+                meta=ReplyMeta(intent="物流", confidence=0.85))
+        if "有货" in text or "库存" in text:
+            return StandardReply(
+                session_id=msg.session_id, content="该商品有货，可以直接下单哦。",
+                meta=ReplyMeta(intent="库存", confidence=0.8))
+        return StandardReply(
+            session_id=msg.session_id, content="您好，请问有什么可以帮您？",
+            meta=ReplyMeta(intent="其他", confidence=0.3, is_fallback=True))
+
+    async def _llm_based(self, msg: StandardMessage) -> StandardReply:
+        """真实 LLM：要求模型同时返回回复与标签(JSON)。M1 完善。"""
+        from openai import AsyncOpenAI
+        client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
+        resp = await client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": self._system_prompt +
+                 "\n\n输出严格 JSON: {\"reply\":..,\"intent\":..,\"confidence\":0-1,"
+                 "\"need_human\":bool,\"is_fallback\":bool}"},
+                {"role": "user", "content": msg.content},
+            ],
+            response_format={"type": "json_object"},
+        )
+        data = json.loads(resp.choices[0].message.content)
+        return StandardReply(
+            session_id=msg.session_id, content=data.get("reply", ""),
+            need_human=data.get("need_human", False),
+            meta=ReplyMeta(intent=data.get("intent"),
+                           confidence=data.get("confidence"),
+                           is_fallback=data.get("is_fallback", False)))
+
+    async def set_model(self, model_id: str) -> None:
+        self.model = model_id
+
+    async def list_available_models(self) -> List[ModelInfo]:
+        return [ModelInfo(model_id=self.model, display_name=self.model, provider="self-hosted")]

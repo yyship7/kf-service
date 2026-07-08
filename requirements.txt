@@ -1,0 +1,12 @@
+# 智能客服 demo — Python 依赖
+# 决策依据见 vault: 20-projects/智能客服/AGENT_SPEC.md
+
+pydantic>=2.0          # 数据模型 / 校验
+httpx>=0.27            # 异步 HTTP：调 LLM、写飞书 Bitable
+python-dotenv>=1.0     # 读 .env 配置
+
+# LLM SDK（自建载体，二选一或按需，先留 openai 兼容客户端）
+openai>=1.0
+
+# 个人号 hook（自测期平台适配器；实际库按你的环境替换）
+# wcferry            # wechatferry，Windows 环境；macOS 开发期先用 mock adapter
