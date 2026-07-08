@@ -8,5 +8,6 @@ python-dotenv>=1.0     # 读 .env 配置
 # LLM SDK（自建载体，二选一或按需，先留 openai 兼容客户端）
 openai>=1.0
 
-# 个人号 hook（自测期平台适配器；实际库按你的环境替换）
-# wcferry            # wechatferry，Windows 环境；macOS 开发期先用 mock adapter
+# 个人号平台适配器（自测期）：wxauto —— 基于 Windows 微信 UI 自动化
+# 仅 Windows 可安装/运行；macOS 开发期用 mock adapter，勿安装此项
+# wxauto              # pip install wxauto （Windows + 微信 3.9.x）
