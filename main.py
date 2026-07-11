@@ -37,10 +37,10 @@ def build_platform():
 
 
 def build_storage():
-    """按配置注入存储。有飞书凭据→bitable；否则→内存桩。"""
+    """按配置注入存储。有飞书凭据→飞书客服表(一问一答一行)；否则→内存桩。"""
     if os.getenv("FEISHU_APP_ID"):
-        from adapters.storage.bitable import BitableStorage
-        return BitableStorage()
+        from adapters.storage.bitable_cs import BitableCSStorage
+        return BitableCSStorage()
     return MemoryStorage()
 
 
@@ -48,28 +48,23 @@ async def process_one(msg: StandardMessage, agent, storage, platform) -> None:
     """一条消息的四步主干处理（两种平台模式共用，零重复）。"""
     print(f"用户({msg.user_id}): {msg.content}")
 
-    await storage.upsert_user(UserRecord(
-        user_id=msg.user_id, platform_openid=f"openid-{msg.user_id}",
-        first_seen=msg.timestamp))
-    await storage.save_message(MessageRecord(
-        msg_id=msg.msg_id, session_id=msg.session_id, direction=Direction.IN,
-        msg_type=msg.msg_type, content=msg.content, created_at=msg.timestamp))
-
     # ①② 调智能体：内部调 LLM，出回复 + meta 标签
-    t0 = time.time()
     reply = await agent.handle(msg)
-    latency = int((time.time() - t0) * 1000)
 
-    # ③ 落库（打标结果来自 reply.meta）
-    await storage.save_message(MessageRecord(
-        msg_id=f"{msg.msg_id}-r", session_id=msg.session_id, direction=Direction.OUT,
-        msg_type=reply.msg_type, content=reply.content,
-        created_at=int(time.time() * 1000), latency_ms=latency))
-    await storage.save_conversation(Conversation(
-        session_id=msg.session_id, user_id=msg.user_id, platform=msg.platform,
-        started_at=msg.timestamp, intent=reply.meta.intent,
-        status=ConvStatus.HANDOFF if reply.need_human else ConvStatus.RESOLVED,
-        resolved_by=ResolvedBy.HUMAN if reply.need_human else ResolvedBy.AGENT))
+    # ③ 落库：飞书客服表按"一问一答一行"写；内存桩按消息级写
+    if hasattr(storage, "save_qa"):
+        ok = await storage.save_qa(msg, reply)
+        print(f"  [存储] 写飞书表 {'✅' if ok else '❌'}  "
+              f"意图={reply.meta.intent} 情绪={reply.meta.emotion_risk} "
+              f"转人工={reply.need_human}")
+    else:
+        await storage.save_message(MessageRecord(
+            msg_id=msg.msg_id, session_id=msg.session_id, direction=Direction.IN,
+            msg_type=msg.msg_type, content=msg.content, created_at=msg.timestamp))
+        await storage.save_message(MessageRecord(
+            msg_id=f"{msg.msg_id}-r", session_id=msg.session_id, direction=Direction.OUT,
+            msg_type=reply.msg_type, content=reply.content,
+            created_at=int(time.time() * 1000)))
 
     # ④ 回发用户
     await platform.send(reply)

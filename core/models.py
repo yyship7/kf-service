@@ -64,6 +64,8 @@ class ReplyMeta(BaseModel):
     intent: Optional[str] = None
     confidence: Optional[float] = None
     is_fallback: bool = False
+    summary: Optional[str] = None       # 会话总结（飞书表"会话总结"列）
+    emotion_risk: Optional[str] = None  # 情绪风险 低/中/高（飞书表"情绪风险"列）
 
 
 class StandardReply(BaseModel):

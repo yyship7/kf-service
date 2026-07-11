@@ -63,15 +63,22 @@ class SelfHostedAgent:
             meta=ReplyMeta(intent="其他", confidence=0.3, is_fallback=True))
 
     async def _llm_based(self, msg: StandardMessage) -> StandardReply:
-        """真实 LLM：要求模型同时返回回复与标签(JSON)。M1 完善。"""
+        """真实 LLM：一次调用同时返回回复与全部标签(JSON)。
+        意图/情绪必须从飞书表固定选项里选，避免单选字段写入失败。"""
         from openai import AsyncOpenAI
         client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
         resp = await client.chat.completions.create(
             model=self.model,
             messages=[
                 {"role": "system", "content": self._system_prompt +
-                 "\n\n输出严格 JSON: {\"reply\":..,\"intent\":..,\"confidence\":0-1,"
-                 "\"need_human\":bool,\"is_fallback\":bool}"},
+                 "\n\n严格输出 JSON，字段与取值约束："
+                 "reply(给用户的回复文本)；"
+                 "intent(意图，只能从[咨询价格,投诉,售后,物流,其他]中选一个)；"
+                 "confidence(0-1)；"
+                 "need_human(bool，投诉/退货/无法处理等敏感诉求为true)；"
+                 "is_fallback(bool，是否走了兜底)；"
+                 "summary(一句话会话总结)；"
+                 "emotion_risk(情绪风险，只能从[正常,不满,需预警]中选一个)"},
                 {"role": "user", "content": msg.content},
             ],
             response_format={"type": "json_object"},
@@ -82,7 +89,9 @@ class SelfHostedAgent:
             need_human=data.get("need_human", False),
             meta=ReplyMeta(intent=data.get("intent"),
                            confidence=data.get("confidence"),
-                           is_fallback=data.get("is_fallback", False)))
+                           is_fallback=data.get("is_fallback", False),
+                           summary=data.get("summary"),
+                           emotion_risk=data.get("emotion_risk")))
 
     async def set_model(self, model_id: str) -> None:
         self.model = model_id

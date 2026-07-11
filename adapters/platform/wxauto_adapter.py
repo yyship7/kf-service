@@ -1,7 +1,14 @@
-"""adapters.platform.wxauto_adapter — 个人号平台适配器（基于 wxauto，M1）。
+"""adapters.platform.wxauto_adapter — 个人号平台适配器（基于 wxauto）。
+
+⚠️ 定位：仅用于本地 demo 自测，**不作为正式交付方案**。
+   已否决其交付资格的三大硬伤（见 vault 踩坑记录）：
+     ① 运维脆弱 + 掉线（前台常驻/抢鼠标/被踢需人工扫码，扛不住 7×24）
+     ② 收费（后台模式属付费闭源版 wxautox，一码一机，且官方禁止商业集成）
+     ③ 数据泄漏 / 安全风险（付费版闭源、消息流经第三方黑盒、需联网注册）
+   正式交付走官方微信客服（adapters/platform/official_kf）。
 
 wxauto = 基于 Windows 微信 PC 客户端 UI 自动化的库（非 hook，官方称不封号）。
-约束：仅 Windows(10/11) + 微信桌面客户端 + Python3.9+；macOS 无法运行。
+约束：仅 Windows(10/11) + 微信桌面客户端(4.1.x 用 wxauto4) + Python3.9+；macOS 无法运行。
 
 映射到 PlatformAdapter：
   - start(): 用 wx.AddListenChat 对配置的联系人加监听，wxauto 回调(msg, chat)
