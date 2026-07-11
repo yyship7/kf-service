@@ -16,3 +16,6 @@ env/
 
 # 日志
 *.log
+
+# 运行时状态
+.kf_cursor
