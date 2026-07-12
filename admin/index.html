@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>智能客服管理后台</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: #f5f6f8; color: #1f2329; font-size: 14px; line-height: 1.6; }
+  #login { max-width: 360px; margin: 120px auto; background: #fff; padding: 32px;
+           border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,.06); }
+  #app { display: none; max-width: 1080px; margin: 0 auto; padding: 24px; }
+  h1 { font-size: 20px; font-weight: 600; margin-bottom: 4px; }
+  h2 { font-size: 16px; font-weight: 600; margin-bottom: 16px; }
+  .sub { color: #8a9099; font-size: 13px; margin-bottom: 20px; }
+  .tabs { display: flex; gap: 8px; border-bottom: 1px solid #e5e6eb; margin-bottom: 20px; }
+  .tab { padding: 10px 18px; cursor: pointer; border-bottom: 2px solid transparent;
+         color: #4e5969; font-weight: 500; }
+  .tab.active { color: #165dff; border-bottom-color: #165dff; }
+  .panel { display: none; background: #fff; padding: 24px; border-radius: 12px;
+           box-shadow: 0 1px 6px rgba(0,0,0,.04); }
+  .panel.active { display: block; }
+  label { display: block; font-weight: 500; margin: 16px 0 6px; }
+  .hint { color: #8a9099; font-size: 12px; font-weight: 400; }
+  input[type=text], input[type=password], input[type=number], textarea, select {
+    width: 100%; padding: 9px 12px; border: 1px solid #dcdfe6; border-radius: 8px;
+    font-size: 14px; font-family: inherit; }
+  textarea { resize: vertical; min-height: 100px; }
+  button { background: #165dff; color: #fff; border: none; padding: 9px 20px;
+           border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 500; }
+  button:hover { background: #0e4fd6; }
+  button.ghost { background: #f2f3f5; color: #4e5969; }
+  button.danger { background: #f53f3f; }
+  button.sm { padding: 5px 12px; font-size: 13px; }
+  .row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+  .row > div { flex: 1; min-width: 160px; }
+  .toast { position: fixed; top: 20px; right: 20px; background: #00b42a; color: #fff;
+           padding: 10px 18px; border-radius: 8px; display: none; z-index: 99; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #f0f1f3;
+           vertical-align: top; }
+  th { color: #8a9099; font-weight: 500; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 12px; }
+  .tag.warn { background: #fff3e8; color: #d25f00; }
+  .tag.ok { background: #e8ffea; color: #009a29; }
+  .tag.risk { background: #ffece8; color: #cb272d; }
+  .kb-item { display: flex; justify-content: space-between; align-items: center;
+             padding: 12px; border: 1px solid #f0f1f3; border-radius: 8px; margin-bottom: 8px; }
+  .kb-item .meta { color: #8a9099; font-size: 12px; }
+  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+</style>
+</head>
+<body>
+<div class="toast" id="toast"></div>
+
+<div id="login">
+  <h1>智能客服管理后台</h1>
+  <p class="sub">请输入管理口令</p>
+  <input type="password" id="pwd" placeholder="口令" onkeydown="if(event.key==='Enter')doLogin()">
+  <div style="margin-top:16px"><button onclick="doLogin()" style="width:100%">登录</button></div>
+</div>
+
+<div id="app">
+  <div class="top">
+    <div><h1>智能客服管理后台</h1><p class="sub" id="kfid">一伴科技有限公司客服</p></div>
+    <button class="ghost sm" onclick="logout()">退出</button>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-t="agent" onclick="switchTab('agent')">Agent 配置</div>
+    <div class="tab" data-t="kb" onclick="switchTab('kb')">知识库</div>
+    <div class="tab" data-t="handoff" onclick="switchTab('handoff')">转人工策略</div>
+    <div class="tab" data-t="records" onclick="switchTab('records')">交互记录</div>
+  </div>
+
+  <div class="panel active" id="p-agent">
+    <h2>Agent 配置</h2>
+    <label>模型 <span class="hint">当前用 deepseek-v4-flash</span></label>
+    <input type="text" id="a-model">
+    <label>回复温度 <span class="hint">0 最严谨 ~ 1 最灵活，客服建议 0.3-0.7</span></label>
+    <input type="number" id="a-temp" step="0.1" min="0" max="1">
+    <label>自定义人设 / prompt <span class="hint">追加到基础人设后，定义客服说话风格、角色、注意事项</span></label>
+    <textarea id="a-persona" placeholder="例：你是XX旗舰店的资深客服，语气亲切专业，多用「亲」，遇到价格问题引导下单……"></textarea>
+    <div style="margin-top:20px"><button onclick="saveAgent()">保存 Agent 配置</button></div>
+  </div>
+
+  <div class="panel" id="p-kb">
+    <h2>知识库 <span class="hint" style="font-weight:400">文件存服务器 knowledge/ 目录，全量塞入 AI 上下文，上传即生效</span></h2>
+    <div id="kb-list"></div>
+    <hr style="border:none;border-top:1px solid #f0f1f3;margin:20px 0">
+    <label>新增 / 编辑知识文件</label>
+    <div class="row" style="margin-bottom:10px">
+      <div><input type="text" id="kb-name" placeholder="文件名，如 商品价格.md"></div>
+    </div>
+    <textarea id="kb-content" placeholder="在这里写知识内容（Markdown 或纯文本），AI 会依据这些回答客户。"></textarea>
+    <div style="margin-top:12px"><button onclick="saveKb()">保存到知识库</button></div>
+  </div>
+
+  <div class="panel" id="p-handoff">
+    <h2>转人工策略 <span class="hint" style="font-weight:400">满足条件时 AI 引导客户联系人工</span></h2>
+    <label><input type="checkbox" id="h-enabled" style="width:auto;margin-right:6px">启用转人工</label>
+    <div class="row" style="margin-top:12px">
+      <div>
+        <label>联系方式类型</label>
+        <select id="h-type"><option>微信号</option><option>电话</option></select>
+      </div>
+      <div>
+        <label>联系方式（号码 / 微信号）</label>
+        <input type="text" id="h-value" placeholder="如 13800138000 或 wxid_xxx">
+      </div>
+    </div>
+    <label>触发关键词 <span class="hint">逗号分隔，命中任一即建议转人工</span></label>
+    <input type="text" id="h-kws" placeholder="投诉,退货,退款,人工,换货">
+    <div style="margin-top:20px"><button onclick="saveHandoff()">保存转人工策略</button></div>
+  </div>
+
+  <div class="panel" id="p-records">
+    <div class="top" style="margin-bottom:12px">
+      <h2 style="margin:0">交互记录 <span class="hint" style="font-weight:400">客户与 AI 的对话（来自飞书表）</span></h2>
+      <button class="ghost sm" onclick="loadRecords()">刷新</button>
+    </div>
+    <div id="rec-table">加载中…</div>
+  </div>
+</div>
+
+<script>
+let TOKEN = localStorage.getItem('kf_admin_token') || '';
+const $ = id => document.getElementById(id);
+function toast(msg, ok=true){ const t=$('toast'); t.textContent=msg;
+  t.style.background = ok ? '#00b42a' : '#f53f3f'; t.style.display='block';
+  setTimeout(()=>t.style.display='none', 2200); }
+
+async function api(path, opts={}){
+  opts.headers = Object.assign({'Content-Type':'application/json','X-Admin-Token':TOKEN}, opts.headers||{});
+  const r = await fetch('/admin/api'+path, opts);
+  if(r.status===401){ logout(); throw new Error('登录已失效'); }
+  const d = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.detail||'请求失败');
+  return d;
+}
+
+async function doLogin(){
+  try{
+    const d = await (await fetch('/admin/api/login',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:$('pwd').value})})).json();
+    if(d.token){ TOKEN=d.token; localStorage.setItem('kf_admin_token',TOKEN); showApp(); }
+    else toast(d.detail||'口令错误', false);
+  }catch(e){ toast('登录失败', false); }
+}
+function logout(){ TOKEN=''; localStorage.removeItem('kf_admin_token');
+  $('app').style.display='none'; $('login').style.display='block'; }
+
+async function showApp(){
+  $('login').style.display='none'; $('app').style.display='block';
+  try{ await loadConfig(); await loadKb(); }catch(e){ toast(e.message,false); }
+}
+
+function switchTab(t){
+  document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.t===t));
+  document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
+  $('p-'+t).classList.add('active');
+  if(t==='records') loadRecords();
+}
+
+async function loadConfig(){
+  const c = await api('/config');
+  $('a-model').value = c.agent.model||'';
+  $('a-temp').value = c.agent.temperature ?? 0.7;
+  $('a-persona').value = c.agent.extra_persona||'';
+  $('h-enabled').checked = !!c.handoff.enabled;
+  $('h-type').value = c.handoff.contact_type||'微信号';
+  $('h-value').value = c.handoff.contact_value||'';
+  $('h-kws').value = (c.handoff.trigger_keywords||[]).join(',');
+}
+async function saveAgent(){
+  try{ await api('/agent',{method:'PUT',body:JSON.stringify({
+    model:$('a-model').value, temperature:parseFloat($('a-temp').value),
+    extra_persona:$('a-persona').value })});
+    toast('已保存，立即生效'); }catch(e){ toast(e.message,false); }
+}
+async function saveHandoff(){
+  try{ await api('/handoff',{method:'PUT',body:JSON.stringify({
+    enabled:$('h-enabled').checked, contact_type:$('h-type').value,
+    contact_value:$('h-value').value,
+    trigger_keywords:$('h-kws').value.split(',').map(s=>s.trim()).filter(Boolean) })});
+    toast('已保存，立即生效'); }catch(e){ toast(e.message,false); }
+}
+
+async function loadKb(){
+  const d = await api('/knowledge');
+  const box = $('kb-list');
+  if(!d.files.length){ box.innerHTML='<p class="hint">暂无知识文件</p>'; return; }
+  box.innerHTML = d.files.map(f=>`<div class="kb-item">
+    <div><b>${f.name}</b> <span class="meta">(${f.size}字节)</span>
+      <div class="meta">${(f.preview||'').replace(/</g,'&lt;')}…</div></div>
+    <div><button class="ghost sm" onclick="editKb('${f.name}')">编辑</button>
+      <button class="danger sm" onclick="delKb('${f.name}')">删除</button></div>
+  </div>`).join('');
+}
+async function editKb(name){
+  const d = await api('/knowledge/content?name='+encodeURIComponent(name));
+  $('kb-name').value = d.name; $('kb-content').value = d.content;
+  window.scrollTo(0,document.body.scrollHeight);
+}
+async function saveKb(){
+  if(!$('kb-name').value){ toast('请填文件名',false); return; }
+  try{ await api('/knowledge',{method:'POST',body:JSON.stringify({
+    name:$('kb-name').value, content:$('kb-content').value })});
+    $('kb-name').value=''; $('kb-content').value=''; await loadKb();
+    toast('已保存，AI 立即可用'); }catch(e){ toast(e.message,false); }
+}
+async function delKb(name){
+  if(!confirm('确定删除 '+name+' ?')) return;
+  try{ await api('/knowledge/'+encodeURIComponent(name),{method:'DELETE'});
+    await loadKb(); toast('已删除'); }catch(e){ toast(e.message,false); }
+}
+
+async function loadRecords(){
+  $('rec-table').innerHTML='加载中…';
+  try{
+    const d = await api('/records');
+    if(!d.records.length){ $('rec-table').innerHTML='<p class="hint">暂无记录</p>'; return; }
+    const tagE = e => e==='需预警'?'<span class="tag risk">需预警</span>'
+      : e==='不满'?'<span class="tag warn">不满</span>':'<span class="tag ok">正常</span>';
+    const tagS = s => s==='待处理'?'<span class="tag warn">待处理</span>'
+      :'<span class="tag ok">已处理</span>';
+    $('rec-table').innerHTML = `<table><thead><tr>
+      <th>时间</th><th>用户</th><th>用户问题</th><th>AI回复</th>
+      <th>意图</th><th>情绪</th><th>状态</th></tr></thead><tbody>`+
+      d.records.map(r=>`<tr>
+        <td>${r.time?new Date(r.time).toLocaleString('zh-CN'):'-'}</td>
+        <td>${(r.user_id||'').slice(0,10)}</td>
+        <td>${(r.question||'').replace(/</g,'&lt;')}</td>
+        <td>${(r.reply||'').replace(/</g,'&lt;').slice(0,60)}</td>
+        <td>${r.intent||'-'}</td><td>${tagE(r.emotion)}</td><td>${tagS(r.status)}</td>
+      </tr>`).join('')+`</tbody></table>`;
+  }catch(e){ $('rec-table').innerHTML='<p class="hint">加载失败：'+e.message+'</p>'; }
+}
+
+if(TOKEN) showApp();
+</script>
+</body>
+</html>

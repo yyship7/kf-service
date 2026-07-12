@@ -18,6 +18,7 @@ import os
 import xml.etree.ElementTree as ET
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import FileResponse
 from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -26,8 +27,10 @@ from adapters.platform.official_kf import OfficialKfAdapter
 from adapters.platform.wecom_crypto import WeComCrypto
 from agent.impl import SelfHostedAgent
 from adapters.storage.bitable_cs import BitableCSStorage
+from admin.api import router as admin_router
 
 app = FastAPI()
+app.include_router(admin_router)
 
 _adapter = OfficialKfAdapter()
 _agent = SelfHostedAgent()
@@ -77,3 +80,9 @@ async def callback(request: Request, msg_signature: str, timestamp: str, nonce: 
 @app.get("/health")
 async def health():
     return {"status": "ok", "kfid": _adapter.open_kfid}
+
+
+@app.get("/admin")
+async def admin_page():
+    """管理后台页面（单页）。"""
+    return FileResponse(os.path.join(os.path.dirname(__file__), "admin", "index.html"))

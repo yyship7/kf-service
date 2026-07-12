@@ -75,3 +75,38 @@ class BitableCSStorage:
                 print(f"  [飞书写入失败] code={d.get('code')} msg={d.get('msg')}")
                 return False
             return True
+
+    async def list_records(self, page_size: int = 50) -> list[dict]:
+        """读交互记录供管理页展示（按时间倒序，最新在前）。"""
+        token = await self._get_token()
+        url = (f"{_BASE}/bitable/v1/apps/{self.app_token}/tables/{self.table_id}"
+               f"/records?page_size={page_size}")
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(url, headers={"Authorization": f"Bearer {token}"})
+            d = r.json()
+            if d.get("code") != 0:
+                return []
+            items = d.get("data", {}).get("items", [])
+
+        def _txt(v):
+            if isinstance(v, list):
+                return "".join(x.get("text", "") for x in v if isinstance(x, dict))
+            return str(v) if v is not None else ""
+
+        rows = []
+        for it in items:
+            f = it.get("fields", {})
+            ts = f.get("时间")
+            rows.append({
+                "time": ts if isinstance(ts, (int, float)) else None,
+                "user_id": _txt(f.get("用户ID")),
+                "question": _txt(f.get("用户问题")),
+                "reply": _txt(f.get("AI回复")),
+                "intent": f.get("意图标签"),
+                "summary": _txt(f.get("会话总结")),
+                "emotion": f.get("情绪风险"),
+                "status": f.get("是否已处理"),
+            })
+        # 按时间倒序（None 排最后）
+        rows.sort(key=lambda x: x["time"] or 0, reverse=True)
+        return rows
