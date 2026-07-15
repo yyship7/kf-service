@@ -226,6 +226,7 @@
       <div class="nav-item" data-t="kb" onclick="switchTab('kb')"><span class="icon">📚</span> 知识库</div>
       <div class="nav-item" data-t="handoff" onclick="switchTab('handoff')"><span class="icon">🔄</span> 转人工策略</div>
       <div class="nav-item" data-t="upgrade" onclick="switchTab('upgrade')"><span class="icon">⬆️</span> 升级服务</div>
+      <div class="nav-item" data-t="campaign" onclick="switchTab('campaign')"><span class="icon">📣</span> 营销推广</div>
       <div class="nav-item" data-t="status" onclick="switchTab('status')"><span class="icon">🩺</span> 系统状态</div>
     </div>
 
@@ -403,6 +404,75 @@
           <h2>手动操作</h2>
           <div class="row"><div><label>客户 external_userid</label><input type="text" id="u-manual-uid" placeholder="wmxxxx"></div></div>
           <div style="margin-top:12px"><button class="sm" onclick="manualUpgrade()">手动发送升级邀请</button></div>
+        </div>
+      </div>
+
+      <!-- 营销推广 -->
+      <div class="panel" id="p-campaign">
+        <div class="card">
+          <h2>营销推广 <span class="hint" style="font-weight:400">按客户画像筛选目标人群，批量发送推广消息</span></h2>
+
+          <!-- 筛选条件区 -->
+          <div style="margin-bottom:16px">
+            <div class="switch-row" style="margin-bottom:12px">
+              <label style="margin:0;font-weight:600">选择策略</label>
+              <select id="camp-strategy" onchange="onStrategyChange()" style="width:auto;min-width:180px">
+                <option value="all">全部客户</option>
+                <option value="profile">按画像筛选</option>
+              </select>
+            </div>
+
+            <!-- 画像筛选条件 -->
+            <div id="camp-filters-area" style="display:none">
+              <label>筛选条件 <span class="hint">添加多个条件，支持 AND/OR 逻辑</span></label>
+              <div id="camp-filter-list" style="margin-bottom:8px"></div>
+              <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+                <select id="camp-new-field" style="width:auto;min-width:140px"></select>
+                <button class="ghost sm" onclick="addFilter()">+ 添加条件</button>
+              </div>
+              <div class="switch-row" style="margin-top:8px">
+                <label style="margin:0">条件逻辑</label>
+                <select id="camp-logic" style="width:auto;min-width:100px">
+                  <option value="AND">全部满足 (AND)</option>
+                  <option value="OR">任一满足 (OR)</option>
+                </select>
+              </div>
+            </div>
+
+            <button class="sm" onclick="previewCampaign()" style="margin-top:12px">🔍 预览筛选结果</button>
+          </div>
+
+          <!-- 预览结果 -->
+          <div id="camp-preview" style="display:none;margin-bottom:16px">
+            <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:16px 0">
+            <h2>筛选结果 <span class="hint" style="font-weight:400" id="camp-count">—</span></h2>
+            <div id="camp-cust-list" style="max-height:240px;overflow-y:auto;border:1px solid rgba(99,179,237,.08);border-radius:8px;padding:8px"></div>
+          </div>
+
+          <!-- 消息编辑区 -->
+          <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:20px 0">
+          <h2>推广消息内容</h2>
+          <div class="prompt-toolbar">
+            <button class="ghost sm" onclick="useTemplate('promotion')">+ 促销模板</button>
+            <button class="ghost sm" onclick="useTemplate('newarrival')">+ 新品模板</button>
+            <button class="ghost sm" onclick="useTemplate('recall')">+ 召回模板</button>
+          </div>
+          <textarea id="camp-content" placeholder="输入推广消息内容，支持换行…" rows="4" style="min-height:100px"></textarea>
+
+          <!-- 发送参数 -->
+          <div class="row" style="margin-top:12px">
+            <div><label>发送间隔(秒) <span class="hint">防止频率限制</span></label><input type="number" id="camp-interval" value="2" min="1" max="10"></div>
+            <div><label>去重时间窗(小时) <span class="hint">X小时内已发过的跳过</span></label><input type="number" id="camp-dedup" value="24" min="0" max="168"></div>
+          </div>
+
+          <!-- 发送按钮 -->
+          <div style="margin-top:20px;display:flex;gap:12px;align-items:center">
+            <button onclick="sendCampaign()">📣 发送推广</button>
+            <span class="hint" id="camp-warning"></span>
+          </div>
+
+          <!-- 发送结果 -->
+          <div id="camp-result" style="display:none;margin-top:16px"></div>
         </div>
       </div>
 
@@ -639,6 +709,7 @@ function switchTab(t){
   if(t==='overview') loadOverview();
   if(t==='status') loadStatus();
   if(t==='status') loadMonitorDetail();
+  if(t==='campaign') loadCampaignFilters();
 }
 
 async function loadConfig(){
@@ -919,6 +990,180 @@ async function sendCustReply(i, userId){
     toast('已发送给客户并记录到飞书');
     loadCustomers();  // 刷新列表，人工回复立即可见
   }catch(e){ toast('发送失败：'+e.message,false); }
+}
+
+// ===== 营销推广 =====
+let _campaignFilters = null;
+let _campaignPreviewData = [];
+
+async function loadCampaignFilters(){
+  if(_campaignFilters) return;  // 只加载一次
+  try{
+    const d = await api('/campaign/filters');
+    _campaignFilters = d;
+    // 填充筛选字段下拉框
+    const allFields = {};
+    Object.assign(allFields, d.profile_labels || {});
+    Object.assign(allFields, d.basic_labels || {});
+    const sel = $('camp-new-field');
+    sel.innerHTML = '<option value="">选择筛选字段…</option>' +
+      Object.keys(allFields).map(f=>`<option value="${f}">${f}</option>`).join('');
+  }catch(e){ toast('加载筛选条件失败',false); }
+}
+
+function onStrategyChange(){
+  const strategy = $('camp-strategy').value;
+  $('camp-filters-area').style.display = strategy === 'profile' ? 'block' : 'none';
+}
+
+function addFilter(){
+  const field = $('camp-new-field').value;
+  if(!field){ toast('请先选择筛选字段',false); return; }
+  const allFields = {};
+  if(_campaignFilters){
+    Object.assign(allFields, _campaignFilters.profile_labels || {});
+    Object.assign(allFields, _campaignFilters.basic_labels || {});
+  }
+  const values = allFields[field] || [];
+  const filterId = 'filter-' + Date.now();
+  const div = document.createElement('div');
+  div.id = filterId;
+  div.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:6px;padding:6px 8px;background:rgba(15,20,35,.4);border-radius:8px';
+  div.innerHTML = `
+    <span style="font-weight:500;min-width:100px">${field}</span>
+    <select multiple style="flex:1;min-height:60px" id="${filterId}-values">
+      ${values.map(v=>`<option value="${v}">${v}</option>`).join('')}
+    </select>
+    <button class="danger sm" onclick="removeFilter('${filterId}')">删除</button>
+  `;
+  $('camp-filter-list').appendChild(div);
+}
+
+function removeFilter(id){
+  $(id).remove();
+}
+
+function buildFilterPayload(){
+  const strategy = $('camp-strategy').value;
+  if(strategy === 'all') return {filters:[], logic:'AND'};
+  // 收集所有筛选条件
+  const filterDivs = $('camp-filter-list').children;
+  const filters = [];
+  for(const div of filterDivs){
+    const field = div.querySelector('span').textContent;
+    const sel = div.querySelector('select');
+    const values = Array.from(sel.selectedOptions).map(o=>o.value);
+    if(values.length) filters.push({field, values});
+  }
+  return {filters, logic: $('camp-logic').value};
+}
+
+async function previewCampaign(){
+  const payload = buildFilterPayload();
+  $('camp-preview').style.display = 'block';
+  $('camp-cust-list').innerHTML = '<p class="hint">筛选中…</p>';
+  try{
+    const d = await api('/campaign/preview',{method:'POST',body:JSON.stringify(payload)});
+    _campaignPreviewData = d.customers || [];
+    $('camp-count').textContent = `共 ${d.total} 人`;
+    if(d.total === 0){
+      $('camp-cust-list').innerHTML = '<p class="hint">无匹配客户</p>';
+    } else {
+      const esc = s => (s||'').replace(/</g,'&lt;');
+      $('camp-cust-list').innerHTML = _campaignPreviewData.map(c=>{
+        const name = c.nickname || c.remark || ('用户'+(c.user_id||'').slice(-6));
+        const tags = [
+          c['购买意愿']?`意愿:${esc(c['购买意愿'])}`:'',
+          c['决策阶段']?esc(c['决策阶段']):'',
+          c['价格敏感度']?`价格:${esc(c['价格敏感度'])}`:'',
+        ].filter(Boolean).join(' · ');
+        return `<div style="padding:4px 8px;border-bottom:1px solid rgba(99,179,237,.04);font-size:13px">
+          <b>${esc(name)}</b> <span class="hint" style="font-size:11px">${tags}</span>
+        </div>`;
+      }).join('');
+    }
+    // 更新发送提示
+    $('camp-warning').textContent = d.total > 0 ? `将向 ${d.total} 位客户发送` : '';
+  }catch(e){ $('camp-cust-list').innerHTML = '<p class="hint">筛选失败：'+e.message+'</p>'; }
+}
+
+function useTemplate(type){
+  const templates = {
+    'promotion': '🎉 限时优惠来啦！\n\n亲，我们正在举办限时促销活动，全场商品立享8折优惠！\n活动时间：即日起至本月底\n\n有任何问题随时联系我们哦～',
+    'newarrival': '🆕 新品上架通知\n\n亲，我们的新品系列已经上线啦！\n这次带来了多款热销商品，品质升级，价格不变。\n\n快来看看有没有你喜欢的吧～',
+    'recall': '💝 好久不见，想你啦！\n\n亲，距离上次咨询已经有一段时间了。\n我们最近有很多优惠和新品，欢迎随时来聊聊～\n\n有需要随时找我们！',
+  };
+  $('camp-content').value = templates[type] || '';
+  toast('已插入模板，可编辑后发送');
+}
+
+async function sendCampaign(){
+  const content = $('camp-content').value.trim();
+  if(!content){ toast('请输入推广消息内容',false); return; }
+
+  // 获取目标客户
+  let userIds = [];
+  const strategy = $('camp-strategy').value;
+  if(strategy === 'all'){
+    // 需要先预览获取全部客户
+    if(_campaignPreviewData.length === 0){
+      toast('请先点击"预览筛选结果"',false); return;
+    }
+    userIds = _campaignPreviewData.map(c=>c.user_id);
+  } else {
+    if(_campaignPreviewData.length === 0){
+      toast('请先点击"预览筛选结果"确认目标客户',false); return;
+    }
+    userIds = _campaignPreviewData.map(c=>c.user_id);
+  }
+
+  if(!userIds.length){ toast('没有目标客户',false); return; }
+  if(userIds.length > 200){ toast('单次最多200人，请缩小筛选范围',false); return; }
+
+  // 二次确认
+  if(!confirm(`确定向 ${userIds.length} 位客户发送推广消息？\n\n注意：微信客服API有48小时窗口限制，超出窗口的客户会发送失败。`)) return;
+
+  const interval = parseInt($('camp-interval').value) || 2;
+  const dedup = parseInt($('camp-dedup').value) || 24;
+
+  $('camp-result').style.display = 'block';
+  $('camp-result').innerHTML = '<p class="hint">正在发送中，请勿关闭页面…</p>';
+
+  try{
+    const d = await api('/campaign/send',{method:'POST',body:JSON.stringify({
+      content, user_ids: userIds, interval_sec: interval, dedup_hours: dedup
+    })});
+
+    const successRate = d.total > 0 ? Math.round(d.success/d.total*100) : 0;
+    let html = `<div style="padding:16px;background:rgba(15,20,35,.4);border-radius:12px;border:1px solid var(--border-glow)">
+      <h2 style="margin-top:0">发送结果</h2>
+      <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">
+        <div class="kpi-card" style="padding:12px"><div class="kpi-value" style="font-size:24px">${d.total}</div><div class="kpi-label">总计</div></div>
+        <div class="kpi-card" style="padding:12px"><div class="kpi-value" style="font-size:24px;color:var(--green)">${d.success}</div><div class="kpi-label">成功</div></div>
+        <div class="kpi-card" style="padding:12px"><div class="kpi-value" style="font-size:24px;color:var(--orange)">${d.skipped}</div><div class="kpi-label">跳过(去重)</div></div>
+        <div class="kpi-card" style="padding:12px"><div class="kpi-value" style="font-size:24px;color:var(--red)">${d.failed}</div><div class="kpi-label">失败</div></div>
+      </div>
+      <p style="margin-top:8px;font-size:13px;color:var(--text-dim)">成功率 ${successRate}% · 失败原因通常为客户超过48小时未互动</p>
+    `;
+
+    // 明细列表
+    if(d.results && d.results.length){
+      const esc = s => (s||'').replace(/</g,'&lt;');
+      html += '<div style="margin-top:12px;max-height:200px;overflow-y:auto"><table><thead><tr><th>客户</th><th>状态</th><th>原因</th></tr></thead><tbody>';
+      for(const r of d.results){
+        const statusColor = r.status==='success'?'var(--green)':r.status==='skipped'?'var(--orange)':'var(--red)';
+        const statusText = r.status==='success'?'✅ 成功':r.status==='skipped'?'⏭️ 跳过':'❌ 失败';
+        html += `<tr><td>${esc(r.nickname||r.user_id)}</td><td style="color:${statusColor}">${statusText}</td><td class="hint">${esc(r.reason||'')}</td></tr>`;
+      }
+      html += '</tbody></table></div>';
+    }
+    html += '</div>';
+    $('camp-result').innerHTML = html;
+    toast(`发送完成：成功${d.success} 跳过${d.skipped} 失败${d.failed}`);
+  }catch(e){
+    $('camp-result').innerHTML = '<p class="hint" style="color:var(--red)">发送失败：'+e.message+'</p>';
+    toast('发送失败',false);
+  }
 }
 
 // ===== 红点轮询 =====

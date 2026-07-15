@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import secrets
 import time
+import asyncio
 from pathlib import Path
 from typing import Set
 
@@ -336,6 +337,218 @@ async def get_customers(x_admin_token: str | None = Header(None)):
     store = BitableCSStorage()
     customers = await store.list_customers(page_size=500, max_pages=5)
     return {"customers": customers}
+
+
+# ============================================================
+# 营销推广群发
+# ============================================================
+
+# 画像字段 → 中文标签 的映射，供前端筛选条件选择
+_PROFILE_LABELS = {
+    "购买意愿": ["高", "中", "低", "无"],
+    "性格倾向": ["急躁型", "温和型", "犹豫型", "理性型"],
+    "沟通偏好": ["简洁", "详细", "友好", "专业"],
+    "产品关注点": ["价格", "质量", "功能", "服务", "其他"],
+    "价格敏感度": ["高", "中", "低"],
+    "决策阶段": ["认知", "考虑", "对比", "决策", "复购"],
+    "服务偏好": ["自助", "人工", "混合"],
+    "情感倾向": ["积极", "中性", "消极"],
+}
+
+# 基本属性筛选选项
+_BASIC_LABELS = {
+    "客户性别": ["男", "女", "未知"],
+    "客户标签": [],  # 动态值，从客户数据中提取
+    "情绪风险": ["正常", "不满", "需预警"],
+    "意图标签": ["咨询价格", "投诉", "售后", "物流", "其他"],
+}
+
+
+@router.get("/campaign/filters")
+async def get_campaign_filters(x_admin_token: str | None = Header(None)):
+    """获取可用的筛选条件选项（画像标签 + 基本属性）。"""
+    _check(x_admin_token)
+    from adapters.storage.bitable_cs import BitableCSStorage
+    store = BitableCSStorage()
+    customers = await store.list_customers(page_size=500, max_pages=5)
+
+    # 从客户数据中提取动态值（如客户标签）
+    dynamic_tags = set()
+    for c in customers:
+        if c.get("tags"):
+            for t in str(c["tags"]).split("、"):
+                t = t.strip()
+                if t:
+                    dynamic_tags.add(t)
+    _BASIC_LABELS["客户标签"] = sorted(dynamic_tags)
+
+    return {
+        "profile_labels": _PROFILE_LABELS,
+        "basic_labels": _BASIC_LABELS,
+    }
+
+
+@router.post("/campaign/preview")
+async def campaign_preview(req: dict = Body(...), x_admin_token: str | None = Header(None)):
+    """预览筛选结果：根据筛选条件返回匹配的客户列表（不发送消息）。
+    
+    筛选条件格式：
+    {
+      "filters": [
+        {"field": "购买意愿", "values": ["高", "中"]},
+        {"field": "价格敏感度", "values": ["低"]},
+        {"field": "客户性别", "values": ["女"]}
+      ],
+      "logic": "AND"  // AND=全部满足, OR=任一满足
+    }
+    
+    特殊值 "ALL" 表示选择全部客户。"""
+    _check(x_admin_token)
+    from adapters.storage.bitable_cs import BitableCSStorage
+    store = BitableCSStorage()
+    customers = await store.list_customers(page_size=500, max_pages=5)
+
+    filters = req.get("filters", [])
+    logic = req.get("logic", "AND")
+
+    if not filters:
+        return {"total": len(customers), "customers": customers}
+
+    matched = []
+    for c in customers:
+        match_results = []
+        for f in filters:
+            field = f.get("field", "")
+            values = f.get("values", [])
+            cust_val = str(c.get(field, ""))
+            # 标签字段可能包含多个值（用、分隔），需要包含匹配
+            if field in ("客户标签",):
+                matched_any = any(v in cust_val for v in values)
+            else:
+                matched_any = cust_val in values
+            match_results.append(matched_any)
+
+        if logic == "AND":
+            is_match = all(match_results)
+        else:
+            is_match = any(match_results)
+
+        if is_match:
+            matched.append(c)
+
+    return {"total": len(matched), "customers": matched}
+
+
+class CampaignSendReq(BaseModel):
+    content: str                    # 推广消息内容
+    user_ids: list[str]             # 目标客户ID列表
+    interval_sec: int = 2           # 发送间隔（秒），防止频率限制
+    dedup_hours: int = 24           # 去重：X小时内已发过的客户跳过
+
+
+@router.post("/campaign/send")
+async def campaign_send(req: CampaignSendReq, x_admin_token: str | None = Header(None)):
+    """批量发送营销推广消息。
+    
+    流程：
+    1. 遍历 user_ids，逐个调用 adapter.send_text 发送
+    2. 每条间隔 interval_sec 秒，防止触发微信频率限制
+    3. 每条结果写入飞书（save_campaign_message）便于追踪
+    4. 返回逐条发送结果汇总
+    
+    注意：微信客服API有48小时窗口限制——客户最后一次互动48小时内才可主动发送。
+    超出窗口的发送会失败，结果中会标记。"""
+    _check(x_admin_token)
+    if not req.content.strip():
+        raise HTTPException(status_code=400, detail="消息内容不能为空")
+    if not req.user_ids:
+        raise HTTPException(status_code=400, detail="请选择至少一个客户")
+    if len(req.user_ids) > 200:
+        raise HTTPException(status_code=400, detail="单次最多发送200人，请分批操作")
+
+    from app_factory import build_app_context
+    ctx = build_app_context()
+    adapter = ctx["adapter"]
+    storage = ctx["storage"]
+
+    if not hasattr(adapter, "send_text"):
+        raise HTTPException(status_code=500, detail="当前平台不支持主动发送消息")
+
+    # 24小时内已发过的客户去重（基于飞书表中的营销推广记录）
+    dedup_set: set[str] = set()
+    if req.dedup_hours > 0 and hasattr(storage, "list_records"):
+        try:
+            store = BitableCSStorage()
+            rows = await store.list_records(page_size=500, max_pages=3)
+            cutoff = int((time.time() - req.dedup_hours * 3600) * 1000)
+            for r in rows:
+                if r.get("question") == "【营销推广】" and r.get("time") and r["time"] >= cutoff:
+                    dedup_set.add(r.get("user_id", ""))
+        except Exception as e:
+            logger.warning("去重检查失败(非致命): %s", e)
+
+    results = []
+    success_count = 0
+    skip_count = 0
+    fail_count = 0
+
+    for uid in req.user_ids:
+        # 去重跳过
+        if uid in dedup_set:
+            results.append({"user_id": uid, "status": "skipped", "reason": f"{req.dedup_hours}小时内已发过"})
+            skip_count += 1
+            continue
+
+        # 查询客户信息用于飞书记录
+        nickname = ""
+        avatar = ""
+        gender = 0
+        remark = ""
+        tags = []
+        if hasattr(adapter, "get_full_customer_info"):
+            try:
+                info = await adapter.get_full_customer_info(uid)
+                nickname = info.get("nickname", "")
+                avatar = info.get("avatar", "")
+                gender = info.get("gender", 0)
+                remark = info.get("remark", "")
+                tags = info.get("tags", [])
+            except Exception:
+                pass
+
+        # 发送消息
+        try:
+            ok = await adapter.send_text(uid, req.content)
+            if ok:
+                success_count += 1
+                results.append({"user_id": uid, "nickname": nickname, "status": "success"})
+                # 写入飞书
+                if hasattr(storage, "save_campaign_message"):
+                    try:
+                        await storage.save_campaign_message(uid, req.content, nickname, avatar, gender, remark, tags)
+                    except Exception as e:
+                        logger.warning("营销推广写入飞书失败: user=%s err=%s", uid, e)
+            else:
+                fail_count += 1
+                results.append({"user_id": uid, "nickname": nickname, "status": "failed", "reason": "发送失败（可能超出48小时窗口）"})
+        except Exception as e:
+            fail_count += 1
+            results.append({"user_id": uid, "nickname": nickname, "status": "failed", "reason": str(e)})
+
+        # 间隔等待（最后一条不用等）
+        if req.interval_sec > 0 and uid != req.user_ids[-1]:
+            await asyncio.sleep(req.interval_sec)
+
+    logger.info("营销推广群发完成: 总计%d 成功%d 跳过%d 失败%d",
+                len(req.user_ids), success_count, skip_count, fail_count)
+
+    return {
+        "total": len(req.user_ids),
+        "success": success_count,
+        "skipped": skip_count,
+        "failed": fail_count,
+        "results": results,
+    }
 
 
 # 服务端记录的"最后已读时间"（user_id → timestamp），用于红点判断

@@ -186,6 +186,31 @@ class BitableCSStorage:
             logger.info("人工回复已写入飞书: user=%s", user_id)
         return ok
 
+    async def save_campaign_message(self, user_id: str, content: str, nickname: str = "",
+                                    avatar: str = "", gender: int = 0,
+                                    remark: str = "", tags: list = None) -> bool:
+        """营销推广消息落一行到飞书表，标记为营销推广，便于后续效果追踪。
+        与 save_human_reply 类似但用不同标记区分。"""
+        fields = {
+            "时间": int(time.time() * 1000),
+            "用户ID": user_id,
+            "客户昵称": nickname,
+            "客户头像": avatar,
+            "客户性别": _gender_text(gender),
+            "客户备注": remark,
+            "客户标签": "、".join(tags) if tags else "",
+            "用户问题": "【营销推广】",
+            "AI回复": content,
+            "意图标签": "其他",
+            "会话总结": "营销推广消息",
+            "情绪风险": "正常",
+            "是否已处理": "已处理",
+        }
+        ok = await self._write_record(fields, context="营销推广")
+        if ok:
+            logger.info("营销推广已写入飞书: user=%s", user_id)
+        return ok
+
     async def list_records(self, page_size: int = 100, max_pages: int = 10) -> list[dict]:
         """读交互记录供管理页展示（按时间倒序，最新在前）。
         支持 page_token 分页，最多翻 max_pages 页。"""
