@@ -551,6 +551,92 @@ async def campaign_send(req: CampaignSendReq, x_admin_token: str | None = Header
     }
 
 
+# ============================================================
+# 营销推广定时任务管理
+# ============================================================
+
+from admin.scheduler import (
+    create_task as sched_create_task,
+    list_tasks as sched_list_tasks,
+    update_task as sched_update_task,
+    delete_task as sched_delete_task,
+    toggle_task as sched_toggle_task,
+)
+
+
+class TaskCreateReq(BaseModel):
+    name: str                       # 任务名称
+    mode: str                       # "once" | "recurring"
+    content: str                    # 推广消息内容
+    filters: list[dict] = []        # 筛选条件
+    logic: str = "AND"             # AND/OR
+    strategy: str = "all"          # "all" | "profile"
+    schedule: dict                  # once: {datetime: "..."} / recurring: {cron: {...}}
+    interval_sec: int = 2
+    dedup_hours: int = 24
+
+
+@router.get("/campaign/tasks")
+async def list_campaign_tasks(x_admin_token: str | None = Header(None)):
+    """获取所有定时任务列表。"""
+    _check(x_admin_token)
+    return {"tasks": sched_list_tasks()}
+
+
+@router.post("/campaign/tasks")
+async def create_campaign_task(req: TaskCreateReq, x_admin_token: str | None = Header(None)):
+    """创建定时任务（单次或周期性）。"""
+    _check(x_admin_token)
+    if not req.name.strip():
+        raise HTTPException(status_code=400, detail="任务名称不能为空")
+    if not req.content.strip():
+        raise HTTPException(status_code=400, detail="消息内容不能为空")
+    if req.mode not in ("once", "recurring"):
+        raise HTTPException(status_code=400, detail="模式必须是 once 或 recurring")
+    if req.mode == "once" and not req.schedule.get("datetime"):
+        raise HTTPException(status_code=400, detail="单次任务需指定 datetime")
+    if req.mode == "recurring" and not req.schedule.get("cron"):
+        raise HTTPException(status_code=400, detail="周期任务需指定 cron")
+
+    task = sched_create_task(
+        name=req.name, mode=req.mode, content=req.content,
+        filters=req.filters, logic=req.logic, strategy=req.strategy,
+        schedule=req.schedule, interval_sec=req.interval_sec, dedup_hours=req.dedup_hours,
+    )
+    return {"ok": True, "task": task}
+
+
+@router.put("/campaign/tasks/{task_id}")
+async def update_campaign_task(task_id: str, req: dict = Body(...), x_admin_token: str | None = Header(None)):
+    """更新定时任务。"""
+    _check(x_admin_token)
+    updated = sched_update_task(task_id, req)
+    if not updated:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"ok": True, "task": updated}
+
+
+@router.delete("/campaign/tasks/{task_id}")
+async def delete_campaign_task(task_id: str, x_admin_token: str | None = Header(None)):
+    """删除定时任务。"""
+    _check(x_admin_token)
+    ok = sched_delete_task(task_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"ok": True}
+
+
+@router.post("/campaign/tasks/{task_id}/toggle")
+async def toggle_campaign_task(task_id: str, req: dict = Body(...), x_admin_token: str | None = Header(None)):
+    """启用/禁用定时任务。"""
+    _check(x_admin_token)
+    enabled = req.get("enabled", True)
+    updated = sched_toggle_task(task_id, enabled)
+    if not updated:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"ok": True, "task": updated}
+
+
 # 服务端记录的"最后已读时间"（user_id → timestamp），用于红点判断
 _LAST_READ: dict[str, int] = {}
 

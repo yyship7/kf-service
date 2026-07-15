@@ -83,6 +83,15 @@ if "wx_shop_kf" in _adapters:
 from admin.api import router as admin_router
 app.include_router(admin_router)
 
+from admin.scheduler import start_scheduler, stop_scheduler
+
+
+@app.on_event("startup")
+async def startup():
+    """服务启动时初始化后台任务。"""
+    await start_scheduler()
+    logger.info("webhook 服务已启动，后台调度器已就绪")
+
 
 @app.get("/wechat-kf")
 async def verify(msg_signature: str, timestamp: str, nonce: str, echostr: str):
@@ -390,6 +399,8 @@ async def admin_page():
 @app.on_event("shutdown")
 async def shutdown():
     """关闭各 adapter 的 HTTP 客户端，释放连接池。"""
+    # 停止营销推广定时调度器
+    await stop_scheduler()
     # 关闭所有已注册的适配器
     for name, adp in _adapters.items():
         if hasattr(adp, "close"):

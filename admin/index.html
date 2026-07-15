@@ -474,6 +474,16 @@
           <!-- 发送结果 -->
           <div id="camp-result" style="display:none;margin-top:16px"></div>
         </div>
+
+        <!-- 定时任务管理 -->
+        <div class="card" style="margin-top:16px">
+          <div class="row" style="margin-bottom:12px;align-items:center">
+            <h2 style="margin:0;flex:1">定时任务 <span class="hint" style="font-weight:400">单次定时 · 周期性自动发送</span></h2>
+            <button class="ghost sm" onclick="loadCampaignTasks()">刷新</button>
+            <button class="sm" onclick="showTaskModal()">+ 新建任务</button>
+          </div>
+          <div id="camp-task-list"><p class="hint">加载中…</p></div>
+        </div>
       </div>
 
       <!-- 系统状态 -->
@@ -710,6 +720,7 @@ function switchTab(t){
   if(t==='status') loadStatus();
   if(t==='status') loadMonitorDetail();
   if(t==='campaign') loadCampaignFilters();
+  if(t==='campaign') loadCampaignTasks();
 }
 
 async function loadConfig(){
@@ -1278,7 +1289,292 @@ async function sendHumanReply(idx){
   }catch(e){ toast('发送失败：'+e.message,false); }
 }
 
+// ===== 定时任务管理 =====
+let _taskEditMode = null;  // null=新建, task_id=编辑
+
+async function loadCampaignTasks(){
+  try{
+    const d = await api('/campaign/tasks');
+    renderCampaignTasks(d.tasks || []);
+  }catch(e){ $('camp-task-list').innerHTML='<p class="hint">加载失败：'+e.message+'</p>'; }
+}
+
+function renderCampaignTasks(tasks){
+  if(!tasks.length){ $('camp-task-list').innerHTML='<p class="hint">暂无定时任务，点击"新建任务"创建</p>'; return; }
+  const esc = s => (s||'').replace(/</g,'&lt;');
+  $('camp-task-list').innerHTML = tasks.map(t=>{
+    const statusBadge = t.enabled
+      ? '<span class="tag ok">启用</span>'
+      : '<span class="tag warn">已停用</span>';
+    const modeText = t.mode === 'once' ? '🕐 单次' : '🔁 周期';
+    let scheduleDesc = '';
+    if(t.mode === 'once'){
+      scheduleDesc = t.schedule?.datetime || '未设置';
+    } else {
+      const c = t.schedule?.cron || {};
+      scheduleDesc = `${c.minute||'*'} ${c.hour||'*'} ${c.day||'*'} ${c.month||'*'} ${c.weekday||'*'}`;
+    }
+    const nextRun = t.next_run ? new Date(t.next_run).toLocaleString('zh-CN') : '—';
+    const lastRun = t.last_run ? new Date(t.last_run).toLocaleString('zh-CN') : '—';
+    const lastResult = t.last_result;
+    let resultBadge = '';
+    if(lastResult){
+      resultBadge = `成功${lastResult.success||0} 失败${lastResult.failed||0}`;
+    }
+    const filterDesc = t.strategy === 'all' ? '全部客户' : `筛选(${(t.filters||[]).length}个条件)`;
+    return `<div style="padding:14px;background:rgba(15,20,35,.4);border-radius:10px;border:1px solid rgba(99,179,237,.08);margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div><b>${esc(t.name)}</b> ${statusBadge} ${modeText}</div>
+        <div style="display:flex;gap:6px">
+          <button class="ghost sm" onclick="toggleCampaignTask('${t.id}', ${!t.enabled})">${t.enabled?'停用':'启用'}</button>
+          <button class="danger sm" onclick="deleteCampaignTask('${t.id}')">删除</button>
+        </div>
+      </div>
+      <div class="hint" style="font-size:12px;line-height:1.8">
+        目标: ${filterDesc} · 调度: <code>${esc(scheduleDesc)}</code><br>
+        下次执行: ${nextRun} · 上次执行: ${lastRun} · 已执行 ${t.run_count||0} 次 ${resultBadge?'· '+resultBadge:''}<br>
+        内容预览: ${esc((t.content||'').slice(0,50))}${(t.content||'').length>50?'…':''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function showTaskModal(){
+  _taskEditMode = null;
+  $('task-modal').style.display = 'flex';
+  $('task-name').value = '';
+  $('task-mode').value = 'once';
+  $('task-content').value = '';
+  $('task-strategy').value = 'all';
+  $('task-interval').value = '2';
+  $('task-dedup').value = '24';
+  // 默认时间为明天10:00
+  const tomorrow = new Date(Date.now() + 86400000);
+  $('task-date').value = tomorrow.toISOString().slice(0,10);
+  $('task-time').value = '10:00';
+  onTaskModeChange();
+  onTaskStrategyChange();
+  // 清空筛选列表
+  $('task-filter-list').innerHTML = '';
+  loadTaskFilterOptions();
+}
+
+function closeTaskModal(){
+  $('task-modal').style.display = 'none';
+}
+
+function onTaskModeChange(){
+  const mode = $('task-mode').value;
+  $('task-once-area').style.display = mode === 'once' ? 'block' : 'none';
+  $('task-recur-area').style.display = mode === 'recurring' ? 'block' : 'none';
+}
+
+function onTaskStrategyChange(){
+  const strategy = $('task-strategy').value;
+  $('task-filters-area').style.display = strategy === 'profile' ? 'block' : 'none';
+}
+
+async function loadTaskFilterOptions(){
+  if(!_campaignFilters){
+    try{ _campaignFilters = await api('/campaign/filters'); }catch(e){ return; }
+  }
+  const allFields = {};
+  Object.assign(allFields, _campaignFilters.profile_labels || {});
+  Object.assign(allFields, _campaignFilters.basic_labels || {});
+  $('task-new-field').innerHTML = '<option value="">选择字段…</option>' +
+    Object.keys(allFields).map(f=>`<option value="${f}">${f}</option>`).join('');
+}
+
+function addTaskFilter(){
+  const field = $('task-new-field').value;
+  if(!field){ toast('请先选择字段',false); return; }
+  const allFields = {};
+  if(_campaignFilters){
+    Object.assign(allFields, _campaignFilters.profile_labels || {});
+    Object.assign(allFields, _campaignFilters.basic_labels || {});
+  }
+  const values = allFields[field] || [];
+  const fid = 'tf-' + Date.now();
+  const div = document.createElement('div');
+  div.id = fid;
+  div.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:6px;padding:6px 8px;background:rgba(15,20,35,.4);border-radius:8px';
+  div.innerHTML = `<span style="font-weight:500;min-width:100px">${field}</span>
+    <select multiple style="flex:1;min-height:60px" id="${fid}-vals">${values.map(v=>`<option value="${v}">${v}</option>`).join('')}</select>
+    <button class="danger sm" onclick="document.getElementById('${fid}').remove()">删除</button>`;
+  $('task-filter-list').appendChild(div);
+}
+
+function applyCronPreset(preset){
+  const presets = {
+    'daily-10':    {minute:'0', hour:'10', day:'*', month:'*', weekday:'*'},
+    'weekly-mon-9':{minute:'0', hour:'9',  day:'*', month:'*', weekday:'0'},
+    'monthly-1':   {minute:'0', hour:'10', day:'1', month:'*', weekday:'*'},
+    'hourly':      {minute:'0', hour:'*', day:'*', month:'*', weekday:'*'},
+  };
+  const c = presets[preset];
+  if(!c) return;
+  $('cron-minute').value = c.minute;
+  $('cron-hour').value = c.hour;
+  $('cron-day').value = c.day;
+  $('cron-month').value = c.month;
+  $('cron-weekday').value = c.weekday;
+  toast('已应用预设');
+}
+
+async function saveCampaignTask(){
+  const name = $('task-name').value.trim();
+  const mode = $('task-mode').value;
+  const content = $('task-content').value.trim();
+  if(!name){ toast('请输入任务名称',false); return; }
+  if(!content){ toast('请输入推广消息内容',false); return; }
+
+  // 构建 schedule
+  let schedule = {};
+  if(mode === 'once'){
+    const dt = $('task-date').value + ' ' + $('task-time').value;
+    if(!$('task-date').value || !$('task-time').value){ toast('请选择执行时间',false); return; }
+    schedule = {datetime: dt};
+  } else {
+    schedule = {cron: {
+      minute: $('cron-minute').value.trim() || '*',
+      hour: $('cron-hour').value.trim() || '*',
+      day: $('cron-day').value.trim() || '*',
+      month: $('cron-month').value.trim() || '*',
+      weekday: $('cron-weekday').value.trim() || '*',
+    }};
+  }
+
+  // 构建筛选条件
+  const strategy = $('task-strategy').value;
+  let filters = [];
+  let logic = 'AND';
+  if(strategy === 'profile'){
+    logic = $('task-logic').value;
+    const filterDivs = $('task-filter-list').children;
+    for(const div of filterDivs){
+      const field = div.querySelector('span').textContent;
+      const sel = div.querySelector('select');
+      const values = Array.from(sel.selectedOptions).map(o=>o.value);
+      if(values.length) filters.push({field, values});
+    }
+    if(!filters.length){ toast('请至少添加一个筛选条件',false); return; }
+  }
+
+  try{
+    await api('/campaign/tasks',{method:'POST',body:JSON.stringify({
+      name, mode, content, filters, logic, strategy, schedule,
+      interval_sec: parseInt($('task-interval').value)||2,
+      dedup_hours: parseInt($('task-dedup').value)||24,
+    })});
+    toast('定时任务已创建');
+    closeTaskModal();
+    loadCampaignTasks();
+  }catch(e){ toast('创建失败：'+e.message,false); }
+}
+
+async function toggleCampaignTask(taskId, enabled){
+  try{
+    await api('/campaign/tasks/'+taskId+'/toggle',{method:'POST',body:JSON.stringify({enabled})});
+    toast(enabled ? '已启用' : '已停用');
+    loadCampaignTasks();
+  }catch(e){ toast('操作失败',false); }
+}
+
+async function deleteCampaignTask(taskId){
+  if(!confirm('确定删除此定时任务？')) return;
+  try{
+    await api('/campaign/tasks/'+taskId,{method:'DELETE'});
+    toast('已删除');
+    loadCampaignTasks();
+  }catch(e){ toast('删除失败',false); }
+}
+
 if(TOKEN) showApp();
 </script>
+
+<!-- 定时任务编辑模态弹窗 -->
+<div id="task-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100;align-items:center;justify-content:center">
+  <div style="background:var(--bg-panel);backdrop-filter:blur(20px);border-radius:16px;border:1px solid var(--border-glow);padding:28px;max-width:560px;width:90%;max-height:85vh;overflow-y:auto">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+      <h2 style="margin:0">新建定时任务</h2>
+      <button class="ghost sm" onclick="closeTaskModal()">✕</button>
+    </div>
+
+    <label>任务名称</label>
+    <input type="text" id="task-name" placeholder="如：周末促销推送">
+
+    <label>发送模式</label>
+    <select id="task-mode" onchange="onTaskModeChange()">
+      <option value="once">单次定时（指定日期时间）</option>
+      <option value="recurring">周期性（cron 表达式）</option>
+    </select>
+
+    <div id="task-once-area" style="margin-top:12px">
+      <label>执行时间</label>
+      <div class="row">
+        <div><input type="date" id="task-date"></div>
+        <div><input type="time" id="task-time"></div>
+      </div>
+    </div>
+
+    <div id="task-recur-area" style="display:none;margin-top:12px">
+      <label>Cron 参数 <span class="hint">* 表示任意</span></label>
+      <div class="row">
+        <div><label style="margin:0 0 2px;font-size:12px" class="hint">分钟</label><input type="text" id="cron-minute" value="*" placeholder="0-59 或 *"></div>
+        <div><label style="margin:0 0 2px;font-size:12px" class="hint">小时</label><input type="text" id="cron-hour" value="*" placeholder="0-23 或 *"></div>
+        <div><label style="margin:0 0 2px;font-size:12px" class="hint">日</label><input type="text" id="cron-day" value="*" placeholder="1-31 或 *"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <div><label style="margin:0 0 2px;font-size:12px" class="hint">月</label><input type="text" id="cron-month" value="*" placeholder="1-12 或 *"></div>
+        <div><label style="margin:0 0 2px;font-size:12px" class="hint">星期几</label><input type="text" id="cron-weekday" value="*" placeholder="0=周一...6=周日 或 *"></div>
+      </div>
+      <p class="hint" style="margin-top:6px">示例：每天10:00 → 分钟0 / 小时10 / 其余*；每周一9:30 → 分钟30 / 小时9 / 星期0</p>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+        <button class="ghost sm" onclick="applyCronPreset('daily-10')">每天10:00</button>
+        <button class="ghost sm" onclick="applyCronPreset('weekly-mon-9')">每周一9:00</button>
+        <button class="ghost sm" onclick="applyCronPreset('monthly-1')">每月1号10:00</button>
+        <button class="ghost sm" onclick="applyCronPreset('hourly')">每小时整点</button>
+      </div>
+    </div>
+
+    <label style="margin-top:16px">目标客户</label>
+    <select id="task-strategy" onchange="onTaskStrategyChange()">
+      <option value="all">全部客户</option>
+      <option value="profile">按画像筛选</option>
+    </select>
+    <div id="task-filters-area" style="display:none;margin-top:8px">
+      <div id="task-filter-list" style="margin-bottom:8px"></div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <select id="task-new-field" style="width:auto;min-width:140px"></select>
+        <button class="ghost sm" onclick="addTaskFilter()">+ 添加条件</button>
+      </div>
+      <div class="switch-row" style="margin-top:8px">
+        <label style="margin:0">条件逻辑</label>
+        <select id="task-logic" style="width:auto;min-width:100px">
+          <option value="AND">全部满足 (AND)</option>
+          <option value="OR">任一满足 (OR)</option>
+        </select>
+      </div>
+    </div>
+
+    <label style="margin-top:16px">推广消息内容</label>
+    <div class="prompt-toolbar">
+      <button class="ghost sm" onclick="useTemplate('promotion')">+ 促销模板</button>
+      <button class="ghost sm" onclick="useTemplate('newarrival')">+ 新品模板</button>
+      <button class="ghost sm" onclick="useTemplate('recall')">+ 召回模板</button>
+    </div>
+    <textarea id="task-content" placeholder="输入推广消息内容…" rows="4" style="min-height:100px"></textarea>
+
+    <div class="row" style="margin-top:12px">
+      <div><label>发送间隔(秒)</label><input type="number" id="task-interval" value="2" min="1" max="10"></div>
+      <div><label>去重时间窗(小时)</label><input type="number" id="task-dedup" value="24" min="0" max="168"></div>
+    </div>
+
+    <div style="margin-top:20px;display:flex;gap:12px">
+      <button onclick="saveCampaignTask()">创建任务</button>
+      <button class="ghost" onclick="closeTaskModal()">取消</button>
+    </div>
+  </div>
+</div>
 </body>
 </html>
