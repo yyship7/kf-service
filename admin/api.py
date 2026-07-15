@@ -368,3 +368,68 @@ async def get_unread_count(x_admin_token: str | None = Header(None)):
             unread_count += 1
             unread_customers.append(uid)
     return {"unread_count": unread_count, "unread_customers": unread_customers}
+
+
+# ============================================================
+# 健康监控联动 API（供驾驶舱读取监控状态与告警历史）
+# ============================================================
+
+import subprocess
+
+_MON_STATUS_FILE = "/home/ubuntu/kf-service/logs/monitor_status.json"
+_MON_ALERTS_FILE = "/home/ubuntu/kf-service/logs/monitor_alerts.jsonl"
+_MON_LOG_FILE = "/home/ubuntu/kf-service/logs/monitor.log"
+
+
+@router.get("/monitor/status")
+async def get_monitor_status(x_admin_token: str | None = Header(None)):
+    """获取监控脚本最新一次检查的结构化状态。
+    返回: {last_check, status, health, uptime_since, restarts_today}"""
+    _check(x_admin_token)
+    try:
+        data = json.loads(Path(_MON_STATUS_FILE).read_text(encoding="utf-8"))
+        return data
+    except FileNotFoundError:
+        return {"last_check": None, "status": "unknown", "message": "监控状态文件不存在，监控可能未启动"}
+    except Exception as e:
+        return {"last_check": None, "status": "error", "message": str(e)}
+
+
+@router.get("/monitor/alerts")
+async def get_monitor_alerts(x_admin_token: str | None = Header(None)):
+    """获取最近的告警事件列表（JSONL → JSON 数组）。
+    查询参数: limit (默认20, 最大50)"""
+    _check(x_admin_token)
+    limit = 20  # 默认返回最近20条
+    try:
+        lines = Path(_MON_ALERTS_FILE).read_text(encoding="utf-8").strip().split("\n")
+        alerts = []
+        for line in reversed(lines):  # 从最新开始
+            if line.strip():
+                try:
+                    alerts.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+            if len(alerts) >= limit:
+                break
+        return {"alerts": alerts, "total": len(lines) if lines[0] else 0}
+    except FileNotFoundError:
+        return {"alerts": [], "total": 0}
+    except Exception as e:
+        return {"alerts": [], "total": 0, "error": str(e)}
+
+
+@router.get("/monitor/log")
+async def get_monitor_log(x_admin_token: str | None = Header(None)):
+    """获取最近 N 行监控日志（纯文本，供调试用）。
+    查询参数: lines (默认50)"""
+    _check(x_admin_token)
+    n = 50
+    try:
+        result = subprocess.run(
+            ["tail", "-n", str(n), _MON_LOG_FILE],
+            capture_output=True, text=True, timeout=5
+        )
+        return {"log": result.stdout}
+    except Exception as e:
+        return {"log": "", "error": str(e)}

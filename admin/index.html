@@ -143,6 +143,29 @@
   .status-name { font-size: 13px; font-weight: 500; }
   .status-val { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
 
+  /* ===== 监控联动 ===== */
+  .monitor-badge.ok { background: rgba(74,222,128,.12); color: var(--green); border:1px solid rgba(74,222,128,.2); }
+  .monitor-badge.warn { background: rgba(251,191,36,.12); color: var(--orange); border:1px solid rgba(251,191,36,.2); }
+  .monitor-badge.err { background: rgba(248,113,113,.12); color: var(--red); border:1px solid rgba(248,113,113,.2); }
+  .monitor-badge.info { background: rgba(76,201,240,.12); color: var(--accent); border:1px solid rgba(76,201,240,.2); }
+  .monitor-stat { flex:1; min-width:120px; background:var(--bg-card); border-radius:10px; border:1px solid var(--border-glow); padding:14px; text-align:center; }
+  .monitor-stat-label { font-size:11px; color:var(--text-dim); margin-bottom:6px; }
+  .monitor-stat-val { font-size:16px; font-weight:600; font-family:"SF Mono",Menlo,monospace; color:var(--text); }
+  .alert-item { display:flex; gap:10px; padding:10px 0; border-bottom:1px solid rgba(99,179,237,.06); align-items:flex-start; }
+  .alert-item:last-child { border-bottom:none; }
+  .alert-time { font-size:11px; color:var(--text-dim); font-family:"SF Mono",Menlo,monospace; white-space:nowrap; flex-shrink:0; width:140px; }
+  .alert-level { font-size:11px; font-weight:600; padding:1px 6px; border-radius:4px; flex-shrink:0; width:40px; text-align:center; }
+  .alert-level.WARN { background:rgba(251,191,36,.15); color:var(--orange); }
+  .alert-level.INFO { background:rgba(76,201,240,.15); color:var(--accent); }
+  .alert-level.ERROR { background:rgba(248,113,113,.15); color:var(--red); }
+  .alert-msg { font-size:13px; color:var(--text); flex:1; }
+  .alert-detail { font-size:11px; color:var(--text-dim); margin-top:2px; }
+  .alert-mini-item { display:flex; gap:8px; align-items:center; padding:6px 0; font-size:12px; }
+  .alert-mini-dot { width:6px; height:6px; border-radius:50%; flex-shrink:0; }
+  .alert-mini-dot.WARN { background:var(--orange); }
+  .alert-mini-dot.INFO { background:var(--accent); }
+  .alert-mini-dot.ERROR { background:var(--red); }
+
   /* ===== 客户卡片 ===== */
   .cust-grid { display: flex; flex-direction: column; gap: 12px; }
   .cust-card { background: var(--bg-card); border: 1px solid var(--border-glow); border-radius: 12px; overflow: hidden; transition: box-shadow .2s; }
@@ -241,6 +264,14 @@
           <div class="status-grid" id="overview-status">
             <div class="status-item"><div class="status-dot ok"></div><div class="status-name">加载中</div><div class="status-val">...</div></div>
           </div>
+        </div>
+        <div class="card" id="monitor-overview-card" style="display:none">
+          <h2>监控状态 <span class="hint" style="font-weight:400" id="monitor-last-check">—</span></h2>
+          <div class="monitor-row" style="display:flex;gap:16px;flex-wrap:wrap;align-items:center">
+            <div class="monitor-badge" id="monitor-badge" style="display:flex;align-items:center;gap:8px;padding:6px 14px;border-radius:8px;font-size:13px;font-weight:500"></div>
+            <div class="monitor-meta" id="monitor-meta" style="color:var(--text-dim);font-size:12px"></div>
+          </div>
+          <div id="monitor-alerts-mini" style="margin-top:12px"></div>
         </div>
       </div>
 
@@ -384,6 +415,24 @@
           </div>
           <div style="margin-top:16px"><button class="ghost sm" onclick="loadStatus()">刷新状态</button></div>
         </div>
+        <div class="card">
+          <h2>监控详情 <span class="hint" style="font-weight:400">由 kf-monitor 每分钟检查</span></h2>
+          <div id="monitor-detail" style="display:flex;gap:16px;flex-wrap:wrap">
+            <div class="monitor-stat"><div class="monitor-stat-label">监控状态</div><div class="monitor-stat-val" id="md-status">—</div></div>
+            <div class="monitor-stat"><div class="monitor-stat-label">上次检查</div><div class="monitor-stat-val" id="md-check">—</div></div>
+            <div class="monitor-stat"><div class="monitor-stat-label">服务运行时长</div><div class="monitor-stat-val" id="md-uptime">—</div></div>
+            <div class="monitor-stat"><div class="monitor-stat-label">今日重启次数</div><div class="monitor-stat-val" id="md-restarts">—</div></div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>告警时间线 <span class="hint" style="font-weight:400">最近20条事件</span></h2>
+          <div id="alerts-timeline"><p class="hint">加载中…</p></div>
+        </div>
+        <div class="card">
+          <h2>监控日志 <span class="hint" style="font-weight:400">最近50行</span></h2>
+          <pre id="monitor-log-view" style="background:rgba(15,20,35,.6);border-radius:8px;padding:12px;font-size:11px;font-family:SF Mono,Menlo,monospace;color:var(--text-dim);max-height:300px;overflow-y:auto;white-space:pre-wrap">加载中…</pre>
+          <div style="margin-top:8px"><button class="ghost sm" onclick="loadMonitorLog()">刷新日志</button></div>
+        </div>
       </div>
     </div>
   </div>
@@ -454,6 +503,8 @@ async function loadOverview(){
     // 系统状态
     renderStatus('overview-status', healthRes);
     renderStatus('status-grid', healthRes);
+    // 监控联动
+    loadMonitorOverview();
   }catch(e){ /* 静默 */ }
   if(_overviewTimer) clearInterval(_overviewTimer);
   _overviewTimer = setInterval(loadOverview, 30000);  // 30秒刷新
@@ -479,6 +530,100 @@ async function loadStatus(){
   }catch(e){ toast('状态加载失败',false); }
 }
 
+// ===== 监控联动 =====
+let _monitorTimer = null;
+
+async function loadMonitorOverview(){
+  try{
+    const [statusRes, alertsRes] = await Promise.all([
+      api('/monitor/status').catch(()=>({status:'unknown'})),
+      api('/monitor/alerts').catch(()=>({alerts:[]}))
+    ]);
+    renderMonitorOverview(statusRes, alertsRes.alerts || []);
+  }catch(e){ /* 静默 */ }
+}
+
+function renderMonitorOverview(status, alerts){
+  const card = $('monitor-overview-card');
+  if(!status.last_check){
+    card.style.display = 'none';
+    return;
+  }
+  card.style.display = 'block';
+  // 徽章
+  const badge = $('monitor-badge');
+  const s = status.status || 'unknown';
+  const badgeMap = {
+    'ok': {cls:'ok', icon:'✅', text:'监控正常'},
+    'degraded': {cls:'warn', icon:'⚠️', text:'依赖降级'},
+    'down': {cls:'err', icon:'❌', text:'服务宕机'},
+    'critical': {cls:'err', icon:'🚨', text:'重启超限'},
+    'recovered': {cls:'info', icon:'🔄', text:'已自动恢复'},
+  };
+  const bm = badgeMap[s] || {cls:'info', icon:'❓', text:'未知'};
+  badge.className = 'monitor-badge ' + bm.cls;
+  badge.innerHTML = `<span>${bm.icon}</span> ${bm.text}`;
+  // 元信息
+  const uptime = status.uptime_since && status.uptime_since !== 'unknown'
+    ? `服务运行自 ${status.uptime_since}` : '';
+  $('monitor-meta').textContent = `上次检查: ${status.last_check} · 今日重启 ${status.restarts_today||0} 次 · ${uptime}`;
+  $('monitor-last-check').textContent = `· ${status.last_check || '—'}`;
+  // 最近告警（最多3条）
+  const recentAlerts = (alerts || []).slice(0, 3);
+  const miniBox = $('monitor-alerts-mini');
+  if(recentAlerts.length === 0){
+    miniBox.innerHTML = '<p class="hint" style="margin-top:8px">暂无告警记录</p>';
+  } else {
+    miniBox.innerHTML = '<div style="margin-top:8px;font-size:12px;color:var(--text-dim);margin-bottom:4px">最近告警</div>' +
+      recentAlerts.map(a=>`<div class="alert-mini-item">
+        <div class="alert-mini-dot ${a.level}"></div>
+        <span style="color:var(--text-dim);font-family:SF Mono,monospace;font-size:11px">${a.time}</span>
+        <span style="flex:1">${(a.message||'').slice(0,80)}</span>
+      </div>`).join('');
+  }
+}
+
+async function loadMonitorDetail(){
+  try{
+    const [statusRes, alertsRes, logRes] = await Promise.all([
+      api('/monitor/status').catch(()=>({})),
+      api('/monitor/alerts').catch(()=>({alerts:[]})),
+      api('/monitor/log').catch(()=>({log:''}))
+    ]);
+    // 详情卡片
+    const s = statusRes.status || '—';
+    const sColor = s==='ok'?'var(--green)':s==='degraded'?'var(--orange)':s==='down'||s==='critical'?'var(--red)':'var(--text-dim)';
+    $('md-status').innerHTML = `<span style="color:${sColor}">${s}</span>`;
+    $('md-check').textContent = statusRes.last_check || '—';
+    $('md-uptime').textContent = statusRes.uptime_since || '—';
+    $('md-restarts').textContent = (statusRes.restarts_today ?? 0) + ' 次';
+    // 告警时间线
+    const alerts = alertsRes.alerts || [];
+    const tl = $('alerts-timeline');
+    if(alerts.length === 0){
+      tl.innerHTML = '<p class="hint">暂无告警记录，系统运行正常 ✅</p>';
+    } else {
+      tl.innerHTML = alerts.map(a=>`<div class="alert-item">
+        <div class="alert-time">${a.time}</div>
+        <div class="alert-level ${a.level}">${a.level}</div>
+        <div style="flex:1"><div class="alert-msg">${(a.message||'').replace(/</g,'&lt;')}</div>
+        ${a.detail?`<div class="alert-detail">${(a.detail||'').replace(/</g,'&lt;')}</div>`:''}</div>
+      </div>`).join('');
+    }
+    // 日志
+    $('monitor-log-view').textContent = logRes.log || '(无日志)';
+  }catch(e){
+    console.error('monitor detail error', e);
+  }
+}
+
+async function loadMonitorLog(){
+  try{
+    const d = await api('/monitor/log');
+    $('monitor-log-view').textContent = d.log || '(无日志)';
+  }catch(e){ toast('日志加载失败',false); }
+}
+
 async function showApp(){
   $('login').style.display='none'; $('app').style.display='block';
   try{ await loadConfig(); await loadKb(); startUnreadPolling(); startClock(); loadOverview(); }catch(e){ toast(e.message,false); }
@@ -493,6 +638,7 @@ function switchTab(t){
   if(t==='upgrade') loadConfig();
   if(t==='overview') loadOverview();
   if(t==='status') loadStatus();
+  if(t==='status') loadMonitorDetail();
 }
 
 async function loadConfig(){
