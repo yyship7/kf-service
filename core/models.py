@@ -19,6 +19,7 @@ class Platform(str, Enum):
     MOCK = "mock"
     PERSONAL_WECHAT = "personal_wechat"
     OFFICIAL_KF = "official_kf"
+    WECOM_SHOP_KF = "wecom_shop_kf"      # 微信小店客服 API（独立于企业微信客服）
 
 
 class MsgType(str, Enum):
@@ -55,6 +56,14 @@ class StandardMessage(BaseModel):
     content: str
     raw_ref: Optional[str] = None     # 原始素材引用（图片URL等）
     timestamp: int                    # Unix ms
+    # 客户详情（由 adapter 调用微信API获取，可选）
+    customer_name: Optional[str] = None   # 客户昵称
+    customer_avatar: Optional[str] = None # 客户头像URL
+    customer_gender: Optional[int] = None # 客户性别 0-未知 1-男 2-女
+    customer_remark: Optional[str] = None      # 客户备注名（externalcontact API）
+    customer_tags: Optional[List[str]] = None   # 客户标签列表（externalcontact API）
+    # 客户画像（由 webhook 从飞书拉取后注入，供 LLM 个性化回复）
+    customer_profile: Optional[dict] = None     # 最近一次画像快照
 
 
 # ---- 下行：标准回复（AGENT_SPEC §2.2）----
@@ -66,6 +75,15 @@ class ReplyMeta(BaseModel):
     is_fallback: bool = False
     summary: Optional[str] = None       # 会话总结（飞书表"会话总结"列）
     emotion_risk: Optional[str] = None  # 情绪风险 低/中/高（飞书表"情绪风险"列）
+    # ---- 客户画像标签（由 LLM 在回复时顺带产出，零额外调用成本）----
+    purchase_intent: Optional[str] = None       # 购买意愿: 高/中/低/无
+    personality: Optional[str] = None            # 性格倾向: 急躁型/温和型/犹豫型/理性型
+    communication_pref: Optional[str] = None     # 沟通偏好: 简洁/详细/友好/专业
+    product_focus: Optional[str] = None          # 产品关注点: 价格/质量/功能/服务/其他
+    price_sensitivity: Optional[str] = None      # 价格敏感度: 高/中/低
+    decision_stage: Optional[str] = None         # 决策阶段: 认知/考虑/对比/决策/复购
+    service_pref: Optional[str] = None           # 服务偏好: 自助/人工/混合
+    sentiment: Optional[str] = None              # 情感倾向: 积极/中性/消极
 
 
 class StandardReply(BaseModel):

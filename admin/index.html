@@ -3,129 +3,395 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>智能客服管理后台</title>
+<title>运营驾驶舱 · 智能客服</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg-deep: #0a0e1a;
+    --bg-panel: rgba(20, 27, 45, 0.72);
+    --bg-card: rgba(30, 38, 60, 0.55);
+    --border-glow: rgba(99, 179, 237, 0.18);
+    --accent: #4cc9f0;
+    --accent-2: #7b2ff7;
+    --text: #e8eef7;
+    --text-dim: #8b9bb4;
+    --green: #4ade80;
+    --orange: #fbbf24;
+    --red: #f87171;
+  }
   body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-         background: #f5f6f8; color: #1f2329; font-size: 14px; line-height: 1.6; }
-  #login { max-width: 360px; margin: 120px auto; background: #fff; padding: 32px;
-           border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,.06); }
-  #app { display: none; max-width: 1080px; margin: 0 auto; padding: 24px; }
-  h1 { font-size: 20px; font-weight: 600; margin-bottom: 4px; }
-  h2 { font-size: 16px; font-weight: 600; margin-bottom: 16px; }
-  .sub { color: #8a9099; font-size: 13px; margin-bottom: 20px; }
-  .tabs { display: flex; gap: 8px; border-bottom: 1px solid #e5e6eb; margin-bottom: 20px; }
-  .tab { padding: 10px 18px; cursor: pointer; border-bottom: 2px solid transparent;
-         color: #4e5969; font-weight: 500; }
-  .tab.active { color: #165dff; border-bottom-color: #165dff; }
-  .panel { display: none; background: #fff; padding: 24px; border-radius: 12px;
-           box-shadow: 0 1px 6px rgba(0,0,0,.04); }
-  .panel.active { display: block; }
-  label { display: block; font-weight: 500; margin: 16px 0 6px; }
-  .hint { color: #8a9099; font-size: 12px; font-weight: 400; }
+         background: var(--bg-deep); color: var(--text); font-size: 14px; line-height: 1.6;
+         min-height: 100vh;
+         background-image: radial-gradient(ellipse at 20% 0%, rgba(123,47,247,.08) 0%, transparent 50%),
+                           radial-gradient(ellipse at 80% 100%, rgba(76,201,240,.08) 0%, transparent 50%); }
+  body::before { content:''; position:fixed; inset:0; z-index:-1; opacity:.03;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Ccircle cx='30' cy='30' r='0.5' fill='white'/%3E%3C/svg%3E"); }
+
+  #login { max-width: 380px; margin: 120px auto; background: var(--bg-panel);
+           backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+           padding: 36px; border-radius: 16px; border: 1px solid var(--border-glow);
+           box-shadow: 0 8px 32px rgba(0,0,0,.3); }
+  #login h1 { font-size: 22px; font-weight: 600; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+              -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  #login .sub { color: var(--text-dim); font-size: 13px; margin-bottom: 20px; }
+
+  #app { display: none; max-width: 1600px; margin: 0 auto; padding: 20px; }
+
+  /* ===== 顶栏 ===== */
+  .topbar { display: flex; justify-content: space-between; align-items: center;
+            margin-bottom: 20px; padding: 16px 24px;
+            background: var(--bg-panel); backdrop-filter: blur(20px); border-radius: 16px;
+            border: 1px solid var(--border-glow); }
+  .topbar h1 { font-size: 20px; font-weight: 600; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+               -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .topbar .sub { color: var(--text-dim); font-size: 13px; }
+  .clock { color: var(--accent); font-family: "SF Mono","Menlo",monospace; font-size: 14px; font-weight: 500; }
+
+  /* ===== 左侧导航 + 右侧内容 ===== */
+  .main-layout { display: flex; gap: 16px; }
+  .sidebar { width: 200px; flex-shrink: 0; background: var(--bg-panel); backdrop-filter: blur(20px);
+             border-radius: 16px; border: 1px solid var(--border-glow); padding: 12px; height: fit-content; }
+  .nav-item { display: flex; align-items: center; gap: 8px; padding: 12px 14px; cursor: pointer;
+              border-radius: 10px; color: var(--text-dim); font-weight: 500; transition: all .2s; font-size: 14px; }
+  .nav-item:hover { background: rgba(76,201,240,.08); color: var(--text); }
+  .nav-item.active { background: linear-gradient(135deg, rgba(76,201,240,.15), rgba(123,47,247,.15));
+                     color: var(--accent); border: 1px solid var(--border-glow); }
+  .nav-item .icon { font-size: 16px; }
+  .nav-badge { background: var(--red); color: #fff; border-radius: 10px; padding: 0 6px;
+               font-size: 11px; font-weight: 600; line-height: 16px; margin-left: auto; }
+
+  .content { flex: 1; min-width: 0; }
+  .panel { display: none; }
+  .panel.active { display: block; animation: fadeIn .3s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+  .card { background: var(--bg-panel); backdrop-filter: blur(20px); border-radius: 16px;
+          border: 1px solid var(--border-glow); padding: 24px; margin-bottom: 16px; }
+  h2 { font-size: 16px; font-weight: 600; margin-bottom: 16px; color: var(--text); }
+  .sub { color: var(--text-dim); font-size: 13px; }
+  .hint { color: var(--text-dim); font-size: 12px; font-weight: 400; }
+  label { display: block; font-weight: 500; margin: 16px 0 6px; color: var(--text); }
   input[type=text], input[type=password], input[type=number], textarea, select {
-    width: 100%; padding: 9px 12px; border: 1px solid #dcdfe6; border-radius: 8px;
-    font-size: 14px; font-family: inherit; }
+    width: 100%; padding: 9px 12px; border: 1px solid rgba(99,179,237,.15); border-radius: 8px;
+    font-size: 14px; font-family: inherit; background: rgba(15,20,35,.6); color: var(--text);
+    transition: border-color .2s; }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); outline: none; }
   textarea { resize: vertical; min-height: 100px; }
-  button { background: #165dff; color: #fff; border: none; padding: 9px 20px;
-           border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 500; }
-  button:hover { background: #0e4fd6; }
-  button.ghost { background: #f2f3f5; color: #4e5969; }
-  button.danger { background: #f53f3f; }
+  textarea.code { font-family: "SF Mono", "Menlo", monospace; font-size: 13px; min-height: 280px; }
+  button { background: linear-gradient(135deg, var(--accent), #3da9d4); color: #fff; border: none;
+           padding: 9px 20px; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 500;
+           transition: all .2s; }
+  button:hover { box-shadow: 0 4px 12px rgba(76,201,240,.25); }
+  button.ghost { background: rgba(255,255,255,.06); color: var(--text-dim); }
+  button.ghost:hover { background: rgba(255,255,255,.12); }
+  button.danger { background: linear-gradient(135deg, var(--red), #dc2626); }
   button.sm { padding: 5px 12px; font-size: 13px; }
   .row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
   .row > div { flex: 1; min-width: 160px; }
-  .toast { position: fixed; top: 20px; right: 20px; background: #00b42a; color: #fff;
-           padding: 10px 18px; border-radius: 8px; display: none; z-index: 99; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #f0f1f3;
-           vertical-align: top; }
-  th { color: #8a9099; font-weight: 500; }
+  .toast { position: fixed; top: 20px; right: 20px; background: var(--green); color: #fff;
+           padding: 10px 18px; border-radius: 8px; display: none; z-index: 99; font-weight: 500; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid rgba(99,179,237,.08);
+           vertical-align: top; word-wrap: break-word; overflow-wrap: break-word; }
+  th { color: var(--text-dim); font-weight: 500; }
   .tag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 12px; }
-  .tag.warn { background: #fff3e8; color: #d25f00; }
-  .tag.ok { background: #e8ffea; color: #009a29; }
-  .tag.risk { background: #ffece8; color: #cb272d; }
+  .tag.warn { background: rgba(251,191,36,.15); color: var(--orange); }
+  .tag.ok { background: rgba(74,222,128,.15); color: var(--green); }
+  .tag.risk { background: rgba(248,113,113,.15); color: var(--red); }
+  .tag.upload { background: rgba(76,201,240,.15); color: var(--accent); }
   .kb-item { display: flex; justify-content: space-between; align-items: center;
-             padding: 12px; border: 1px solid #f0f1f3; border-radius: 8px; margin-bottom: 8px; }
-  .kb-item .meta { color: #8a9099; font-size: 12px; }
-  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+             padding: 12px; border: 1px solid rgba(99,179,237,.08); border-radius: 8px; margin-bottom: 8px; }
+  .kb-item .meta { color: var(--text-dim); font-size: 12px; }
+  .upload-zone { border: 2px dashed rgba(99,179,237,.2); border-radius: 12px; padding: 24px;
+                 text-align: center; cursor: pointer; transition: border-color .2s; }
+  .upload-zone:hover { border-color: var(--accent); }
+  .upload-zone.dragover { border-color: var(--accent); background: rgba(76,201,240,.05); }
+  .upload-zone input { display: none; }
+  .switch { position: relative; display: inline-block; width: 44px; height: 22px; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; cursor: pointer; top:0; left:0; right:0; bottom:0;
+            background: rgba(255,255,255,.15); border-radius: 22px; transition: .3s; }
+  .slider:before { content: ""; position: absolute; height: 18px; width: 18px;
+            left: 2px; bottom: 2px; background: #fff; border-radius: 50%; transition: .3s; }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider:before { transform: translateX(22px); }
+  .switch-row { display: flex; align-items: center; gap: 10px; margin: 12px 0; }
+  .switch-row label { margin: 0; }
+  .prompt-toolbar { display: flex; gap: 8px; margin-bottom: 8px; }
+  .prompt-toolbar button { padding: 4px 10px; font-size: 12px; }
+  .char-count { color: var(--text-dim); font-size: 12px; text-align: right; margin-top: 4px; }
+
+  /* ===== KPI 卡片 ===== */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 16px; }
+  .kpi-card { background: var(--bg-card); backdrop-filter: blur(20px); border-radius: 16px;
+              border: 1px solid var(--border-glow); padding: 20px; transition: transform .2s, box-shadow .2s; }
+  .kpi-card:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(76,201,240,.12); }
+  .kpi-icon { font-size: 28px; margin-bottom: 8px; }
+  .kpi-value { font-size: 32px; font-weight: 700; font-family: "SF Mono","Menlo",monospace;
+               background: linear-gradient(135deg, var(--accent), var(--accent-2));
+               -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .kpi-label { color: var(--text-dim); font-size: 13px; margin-top: 4px; }
+  .kpi-sub { font-size: 11px; color: var(--text-dim); margin-top: 4px; }
+
+  /* ===== 系统状态 ===== */
+  .status-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .status-item { background: var(--bg-card); border-radius: 12px; border: 1px solid var(--border-glow);
+                 padding: 16px; text-align: center; }
+  .status-dot { width: 10px; height: 10px; border-radius: 50%; margin: 0 auto 8px; }
+  .status-dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(74,222,128,.4); }
+  .status-dot.err { background: var(--red); box-shadow: 0 0 8px rgba(248,113,113,.4); }
+  .status-name { font-size: 13px; font-weight: 500; }
+  .status-val { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+
+  /* ===== 客户卡片 ===== */
+  .cust-grid { display: flex; flex-direction: column; gap: 12px; }
+  .cust-card { background: var(--bg-card); border: 1px solid var(--border-glow); border-radius: 12px; overflow: hidden; transition: box-shadow .2s; }
+  .cust-card.unread { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(76,201,240,.1); }
+  .cust-card:hover { box-shadow: 0 4px 16px rgba(76,201,240,.08); }
+  .cust-header { display: flex; align-items: center; gap: 12px; padding: 14px 16px; cursor: pointer; }
+  .cust-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; background: rgba(255,255,255,.08); flex-shrink: 0; }
+  .cust-avatar.placeholder { display: flex; align-items: center; justify-content: center; font-size: 18px; color: var(--text-dim); }
+  .cust-info { flex: 1; min-width: 0; }
+  .cust-name { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+  .cust-meta { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+  .cust-badge { display: inline-block; width: 8px; height: 8px; background: var(--red); border-radius: 50%; flex-shrink: 0; }
+  .cust-tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: rgba(76,201,240,.12); color: var(--accent); margin-left: 4px; }
+  .cust-body { display: none; border-top: 1px solid rgba(99,179,237,.08); padding: 0; }
+  .cust-card.expanded .cust-body { display: block; }
+  .cust-card.expanded .cust-arrow { transform: rotate(180deg); }
+  .cust-arrow { transition: transform .2s; color: var(--text-dim); font-size: 12px; }
+  .msg-list { max-height: 360px; overflow-y: auto; }
+  .msg-item { padding: 12px 16px; border-bottom: 1px solid rgba(99,179,237,.06); }
+  .msg-item.human { background: rgba(76,201,240,.05); }
+  .msg-time { font-size: 11px; color: var(--text-dim); margin-bottom: 4px; }
+  .msg-q { font-size: 13px; color: var(--text); margin-bottom: 4px; }
+  .msg-a { font-size: 13px; color: var(--text-dim); padding-left: 12px; border-left: 3px solid var(--accent); margin-bottom: 4px; }
+  .msg-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+  .cust-reply-bar { padding: 12px 16px; background: rgba(15,20,35,.4); border-top: 1px solid rgba(99,179,237,.08); }
+  .cust-reply-bar textarea { min-height: 50px; margin-bottom: 8px; }
+  .cust-reply-bar .btns { display: flex; gap: 8px; }
+  select option { background: var(--bg-deep); color: var(--text); }
 </style>
 </head>
 <body>
 <div class="toast" id="toast"></div>
 
 <div id="login">
-  <h1>智能客服管理后台</h1>
-  <p class="sub">请输入管理口令</p>
+  <h1>运营驾驶舱</h1>
+  <p class="sub">智能客服管理系统 · 请输入管理口令</p>
   <input type="password" id="pwd" placeholder="口令" onkeydown="if(event.key==='Enter')doLogin()">
   <div style="margin-top:16px"><button onclick="doLogin()" style="width:100%">登录</button></div>
 </div>
 
 <div id="app">
-  <div class="top">
-    <div><h1>智能客服管理后台</h1><p class="sub" id="kfid">一伴科技有限公司客服</p></div>
-    <button class="ghost sm" onclick="logout()">退出</button>
-  </div>
-
-  <div class="tabs">
-    <div class="tab active" data-t="agent" onclick="switchTab('agent')">Agent 配置</div>
-    <div class="tab" data-t="kb" onclick="switchTab('kb')">知识库</div>
-    <div class="tab" data-t="handoff" onclick="switchTab('handoff')">转人工策略</div>
-    <div class="tab" data-t="records" onclick="switchTab('records')">交互记录</div>
-  </div>
-
-  <div class="panel active" id="p-agent">
-    <h2>Agent 配置</h2>
-    <label>模型 <span class="hint">当前用 deepseek-v4-flash</span></label>
-    <input type="text" id="a-model">
-    <label>回复温度 <span class="hint">0 最严谨 ~ 1 最灵活，客服建议 0.3-0.7</span></label>
-    <input type="number" id="a-temp" step="0.1" min="0" max="1">
-    <label>自定义人设 / prompt <span class="hint">追加到基础人设后，定义客服说话风格、角色、注意事项</span></label>
-    <textarea id="a-persona" placeholder="例：你是XX旗舰店的资深客服，语气亲切专业，多用「亲」，遇到价格问题引导下单……"></textarea>
-    <div style="margin-top:20px"><button onclick="saveAgent()">保存 Agent 配置</button></div>
-  </div>
-
-  <div class="panel" id="p-kb">
-    <h2>知识库 <span class="hint" style="font-weight:400">文件存服务器 knowledge/ 目录，全量塞入 AI 上下文，上传即生效</span></h2>
-    <div id="kb-list"></div>
-    <hr style="border:none;border-top:1px solid #f0f1f3;margin:20px 0">
-    <label>新增 / 编辑知识文件</label>
-    <div class="row" style="margin-bottom:10px">
-      <div><input type="text" id="kb-name" placeholder="文件名，如 商品价格.md"></div>
+  <!-- 顶栏 -->
+  <div class="topbar">
+    <div><h1>运营驾驶舱</h1><p class="sub" id="kfid">智能客服管理系统</p></div>
+    <div style="display:flex;align-items:center;gap:16px">
+      <span class="clock" id="clock">--:--:--</span>
+      <button class="ghost sm" onclick="logout()">退出</button>
     </div>
-    <textarea id="kb-content" placeholder="在这里写知识内容（Markdown 或纯文本），AI 会依据这些回答客户。"></textarea>
-    <div style="margin-top:12px"><button onclick="saveKb()">保存到知识库</button></div>
   </div>
 
-  <div class="panel" id="p-handoff">
-    <h2>转人工策略 <span class="hint" style="font-weight:400">满足条件时 AI 引导客户联系人工</span></h2>
-    <label><input type="checkbox" id="h-enabled" style="width:auto;margin-right:6px">启用转人工</label>
-    <div class="row" style="margin-top:12px">
-      <div>
-        <label>联系方式类型</label>
-        <select id="h-type"><option>微信号</option><option>电话</option></select>
+  <div class="main-layout">
+    <!-- 左侧导航 -->
+    <div class="sidebar">
+      <div class="nav-item active" data-t="overview" onclick="switchTab('overview')"><span class="icon">📊</span> 运营概览</div>
+      <div class="nav-item" data-t="customers" onclick="switchTab('customers')"><span class="icon">👥</span> 客户管理 <span class="nav-badge" id="unread-dot" style="display:none">0</span></div>
+      <div class="nav-item" data-t="records" onclick="switchTab('records')"><span class="icon">💬</span> 交互记录</div>
+      <div class="nav-item" data-t="agent" onclick="switchTab('agent')"><span class="icon">⚙️</span> Agent配置</div>
+      <div class="nav-item" data-t="kb" onclick="switchTab('kb')"><span class="icon">📚</span> 知识库</div>
+      <div class="nav-item" data-t="handoff" onclick="switchTab('handoff')"><span class="icon">🔄</span> 转人工策略</div>
+      <div class="nav-item" data-t="upgrade" onclick="switchTab('upgrade')"><span class="icon">⬆️</span> 升级服务</div>
+      <div class="nav-item" data-t="status" onclick="switchTab('status')"><span class="icon">🩺</span> 系统状态</div>
+    </div>
+
+    <!-- 右侧内容 -->
+    <div class="content">
+      <!-- 运营概览 -->
+      <div class="panel active" id="p-overview">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-icon">💬</div>
+            <div class="kpi-value" id="kpi-msgs">--</div>
+            <div class="kpi-label">今日消息量</div>
+            <div class="kpi-sub" id="kpi-msgs-sub">加载中…</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-icon">👥</div>
+            <div class="kpi-value" id="kpi-customers">--</div>
+            <div class="kpi-label">活跃客户数</div>
+            <div class="kpi-sub" id="kpi-customers-sub">加载中…</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-icon">🤖</div>
+            <div class="kpi-value" id="kpi-ai-rate">--</div>
+            <div class="kpi-label">AI 解决率</div>
+            <div class="kpi-sub" id="kpi-ai-sub">加载中…</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-icon">⚠️</div>
+            <div class="kpi-value" id="kpi-attention">--</div>
+            <div class="kpi-label">需关注数</div>
+            <div class="kpi-sub" id="kpi-attention-sub">加载中…</div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>系统状态概览</h2>
+          <div class="status-grid" id="overview-status">
+            <div class="status-item"><div class="status-dot ok"></div><div class="status-name">加载中</div><div class="status-val">...</div></div>
+          </div>
+        </div>
       </div>
-      <div>
-        <label>联系方式（号码 / 微信号）</label>
-        <input type="text" id="h-value" placeholder="如 13800138000 或 wxid_xxx">
+
+      <!-- 客户管理 -->
+      <div class="panel" id="p-customers">
+        <div class="card">
+          <div class="row" style="margin-bottom:12px;align-items:center">
+            <h2 style="margin:0;flex:1">客户管理 <span class="hint" style="font-weight:400">点击卡片展开对话，可直接人工回复</span></h2>
+            <button class="ghost sm" onclick="loadCustomers()">刷新</button>
+          </div>
+          <div id="cust-list">加载中…</div>
+        </div>
+      </div>
+
+      <!-- 交互记录 -->
+      <div class="panel" id="p-records">
+        <div class="card">
+          <div class="row" style="margin-bottom:12px;align-items:center">
+            <h2 style="margin:0;flex:1">交互记录 <span class="hint" style="font-weight:400">全量对话（来自飞书表），可人工干预</span></h2>
+            <button class="ghost sm" onclick="loadRecords()">刷新</button>
+          </div>
+          <div id="rec-table">加载中…</div>
+        </div>
+      </div>
+
+      <!-- Agent 配置 -->
+      <div class="panel" id="p-agent">
+        <div class="card">
+          <h2>Agent 配置</h2>
+          <div class="row">
+            <div>
+              <label>模型选择 <span class="hint">选择后即时切换</span></label>
+              <select id="a-model-select">
+                <option value="deepseek-v4-flash">DeepSeek V4 Flash</option>
+                <option value="hy3">腾讯混元3 (Hunyuan 3)</option>
+              </select>
+            </div>
+            <div>
+              <label>回复温度 <span class="hint">0 最严谨 ~ 1 最灵活</span></label>
+              <input type="number" id="a-temp" step="0.1" min="0" max="1">
+            </div>
+          </div>
+          <label>System Prompt <span class="hint">完整编辑客服 AI 的系统提示词</span></label>
+          <div class="prompt-toolbar">
+            <button class="ghost sm" onclick="resetPrompt()">恢复默认</button>
+            <button class="ghost sm" onclick="insertSnippet('角色')">+ 插入角色模板</button>
+            <button class="ghost sm" onclick="insertSnippet('规则')">+ 插入规则模板</button>
+          </div>
+          <textarea id="a-prompt" class="code" placeholder="在此编辑完整的 System Prompt…"></textarea>
+          <div class="char-count" id="prompt-count">0 字符</div>
+          <label>自定义人设追加 <span class="hint">（可选）追加到 System Prompt 之后</span></label>
+          <textarea id="a-persona" placeholder="例：语气亲切专业，多用「亲」…"></textarea>
+          <div class="switch-row">
+            <label class="switch"><input type="checkbox" id="a-search"><span class="slider"></span></label>
+            <label>启用联网搜索 <span class="hint">知识库无答案时，自动用 agent-reach Exa 搜索补充</span></label>
+          </div>
+          <div style="margin-top:20px"><button onclick="saveAgent()">保存 Agent 配置</button></div>
+        </div>
+      </div>
+
+      <!-- 知识库 -->
+      <div class="panel" id="p-kb">
+        <div class="card">
+          <h2>知识库 <span class="hint" style="font-weight:400">文件存服务器 knowledge/ 目录，上传即生效</span></h2>
+          <div class="upload-zone" id="upload-zone" onclick="document.getElementById('file-input').click()">
+            <input type="file" id="file-input" multiple accept=".md,.txt,.pdf,.docx,.doc,.csv,.json,.xlsx,.html,.htm">
+            <p style="color:var(--text-dim)">📁 点击或拖拽文件到此处上传</p>
+            <p class="hint">支持 .md / .txt / .pdf / .docx / .csv / .json / .xlsx（最大 10MB）</p>
+          </div>
+          <div id="kb-list" style="margin-top:16px"></div>
+          <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:20px 0">
+          <label>新增 / 编辑文本知识文件</label>
+          <div class="row" style="margin-bottom:10px"><div><input type="text" id="kb-name" placeholder="文件名，如 商品价格.md"></div></div>
+          <textarea id="kb-content" placeholder="在这里写知识内容（Markdown 或纯文本）…"></textarea>
+          <div style="margin-top:12px"><button onclick="saveKb()">保存到知识库</button></div>
+        </div>
+      </div>
+
+      <!-- 转人工策略 -->
+      <div class="panel" id="p-handoff">
+        <div class="card">
+          <h2>转人工策略 <span class="hint" style="font-weight:400">满足条件时 AI 引导客户联系人工</span></h2>
+          <label><input type="checkbox" id="h-enabled" style="width:auto;margin-right:6px">启用转人工</label>
+          <div class="row" style="margin-top:12px">
+            <div><label>联系方式类型</label><select id="h-type"><option>微信号</option><option>电话</option></select></div>
+            <div><label>联系方式（号码 / 微信号）</label><input type="text" id="h-value" placeholder="如 13800138000"></div>
+          </div>
+          <label>触发关键词 <span class="hint">逗号分隔，命中任一即建议转人工</span></label>
+          <input type="text" id="h-kws" placeholder="投诉,退货,退款,人工,换货">
+          <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:20px 0">
+          <h2>自动转接 & 人工通知</h2>
+          <div class="switch-row"><label class="switch"><input type="checkbox" id="h-auto-transfer"><span class="slider"></span></label>
+            <label>自动转接人工 <span class="hint">AI 判断需要人工时，自动调用微信客服API转接</span></label></div>
+          <div class="switch-row"><label class="switch"><input type="checkbox" id="h-auto-notify"><span class="slider"></span></label>
+            <label>每条回复通知人工 <span class="hint">推送对话摘要到企业微信群</span></label></div>
+          <label>企业微信群机器人 Webhook</label>
+          <input type="text" id="h-webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx">
+          <div style="margin-top:20px"><button onclick="saveHandoff()">保存转人工策略</button></div>
+        </div>
+      </div>
+
+      <!-- 升级服务 -->
+      <div class="panel" id="p-upgrade">
+        <div class="card">
+          <h2>升级服务 <span class="hint" style="font-weight:400">引导客户添加企业成员为联系人，沉淀长期关系</span></h2>
+          <div class="switch-row"><label class="switch"><input type="checkbox" id="u-enabled"><span class="slider"></span></label>
+            <label>启用升级服务</label></div>
+          <label>触发模式</label>
+          <select id="u-mode">
+            <option value="auto">智能触发（AI判断购买意向时自动）</option>
+            <option value="keyword">关键词触发</option>
+            <option value="manual">仅手动触发</option>
+          </select>
+          <label>关键词触发词 <span class="hint">逗号分隔</span></label>
+          <input type="text" id="u-kws" placeholder="买,下单,购买,怎么买">
+          <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:20px 0">
+          <h2>升级目标配置</h2>
+          <div class="row">
+            <div><label>升级类型</label><select id="u-type"><option value="member">添加成员为联系人</option><option value="group_chat">邀请加入群聊</option></select></div>
+            <div><label>指定企业成员ID</label><input type="text" id="u-userid" placeholder="如 ZhangSan"></div>
+          </div>
+          <div id="u-groupchat-wrap" style="display:none">
+            <label>群聊ID</label><input type="text" id="u-chatid" placeholder="如 wrxxxx">
+          </div>
+          <label>引导话术</label>
+          <textarea id="u-message" placeholder="升级邀请发送成功后的提示文案"></textarea>
+          <div style="margin-top:20px"><button onclick="saveUpgrade()">保存升级服务配置</button></div>
+          <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:20px 0">
+          <h2>手动操作</h2>
+          <div class="row"><div><label>客户 external_userid</label><input type="text" id="u-manual-uid" placeholder="wmxxxx"></div></div>
+          <div style="margin-top:12px"><button class="sm" onclick="manualUpgrade()">手动发送升级邀请</button></div>
+        </div>
+      </div>
+
+      <!-- 系统状态 -->
+      <div class="panel" id="p-status">
+        <div class="card">
+          <h2>系统状态 <span class="hint" style="font-weight:400">实时健康检查</span></h2>
+          <div class="status-grid" id="status-grid">
+            <div class="status-item"><div class="status-dot ok"></div><div class="status-name">加载中</div><div class="status-val">...</div></div>
+          </div>
+          <div style="margin-top:16px"><button class="ghost sm" onclick="loadStatus()">刷新状态</button></div>
+        </div>
       </div>
     </div>
-    <label>触发关键词 <span class="hint">逗号分隔，命中任一即建议转人工</span></label>
-    <input type="text" id="h-kws" placeholder="投诉,退货,退款,人工,换货">
-    <div style="margin-top:20px"><button onclick="saveHandoff()">保存转人工策略</button></div>
-  </div>
-
-  <div class="panel" id="p-records">
-    <div class="top" style="margin-bottom:12px">
-      <h2 style="margin:0">交互记录 <span class="hint" style="font-weight:400">客户与 AI 的对话（来自飞书表）</span></h2>
-      <button class="ghost sm" onclick="loadRecords()">刷新</button>
-    </div>
-    <div id="rec-table">加载中…</div>
   </div>
 </div>
 
 <script>
 let TOKEN = localStorage.getItem('kf_admin_token') || '';
+let DEFAULT_PROMPT = '';  // 保存默认 prompt 供恢复
 const $ = id => document.getElementById(id);
 function toast(msg, ok=true){ const t=$('toast'); t.textContent=msg;
   t.style.background = ok ? '#00b42a' : '#f53f3f'; t.style.display='block';
@@ -152,52 +418,200 @@ async function doLogin(){
 function logout(){ TOKEN=''; localStorage.removeItem('kf_admin_token');
   $('app').style.display='none'; $('login').style.display='block'; }
 
+function startClock(){
+  function tick(){ $('clock').textContent = new Date().toLocaleTimeString('zh-CN',{hour12:false}); }
+  tick(); setInterval(tick, 1000);
+}
+
+// ===== 运营概览 =====
+let _overviewTimer = null;
+async function loadOverview(){
+  try{
+    const [custRes, healthRes] = await Promise.all([
+      api('/customers').catch(()=>({customers:[]})),
+      fetch('/health').then(r=>r.json()).catch(()=>({})),
+    ]);
+    const customers = custRes.customers || [];
+    const now = new Date(); const todayStart = new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime();
+    let todayMsgs = 0, attentionCount = 0, aiResolved = 0, totalHandled = 0;
+    customers.forEach(c=>{
+      (c.messages||[]).forEach(m=>{
+        if(m.time && m.time >= todayStart) todayMsgs++;
+        if(m.status === '待处理') attentionCount++;
+        totalHandled++;
+        if(!c.messages || c.messages.length===0 || m.status==='已处理') aiResolved++;
+      });
+    });
+    $('kpi-msgs').textContent = todayMsgs;
+    $('kpi-msgs-sub').textContent = `总消息 ${customers.reduce((s,c)=>s+(c.messages||[]).length,0)} 条`;
+    $('kpi-customers').textContent = customers.length;
+    $('kpi-customers-sub').textContent = `未读 ${_unreadSet.size} 人`;
+    const rate = totalHandled>0 ? Math.round(aiResolved/totalHandled*100) : 100;
+    $('kpi-ai-rate').textContent = rate + '%';
+    $('kpi-ai-sub').textContent = `AI处理 ${aiResolved}/${totalHandled}`;
+    $('kpi-attention').textContent = attentionCount;
+    $('kpi-attention-sub').textContent = attentionCount>0 ? '需人工跟进' : '全部已处理';
+    // 系统状态
+    renderStatus('overview-status', healthRes);
+    renderStatus('status-grid', healthRes);
+  }catch(e){ /* 静默 */ }
+  if(_overviewTimer) clearInterval(_overviewTimer);
+  _overviewTimer = setInterval(loadOverview, 30000);  // 30秒刷新
+}
+
+function renderStatus(elId, h){
+  const items = [
+    {name:'系统', ok:h.status==='ok', val:h.status||'...'},
+    {name:'LLM', ok:h.llm==='ok', val:h.llm==='ok'?'正常':'异常'},
+    {name:'飞书', ok:h.feishu==='ok', val:h.feishu==='ok'?'已连接':'异常'},
+    {name:'微信', ok:h.wechat==='ok', val:h.wechat==='ok'?'已连接':'异常'},
+  ];
+  $(elId).innerHTML = items.map(s=>
+    `<div class="status-item"><div class="status-dot ${s.ok?'ok':'err'}"></div><div class="status-name">${s.name}</div><div class="status-val">${s.val}</div></div>`
+  ).join('');
+}
+
+async function loadStatus(){
+  try{
+    const h = await fetch('/health').then(r=>r.json());
+    renderStatus('status-grid', h);
+    renderStatus('overview-status', h);
+  }catch(e){ toast('状态加载失败',false); }
+}
+
 async function showApp(){
   $('login').style.display='none'; $('app').style.display='block';
-  try{ await loadConfig(); await loadKb(); }catch(e){ toast(e.message,false); }
+  try{ await loadConfig(); await loadKb(); startUnreadPolling(); startClock(); loadOverview(); }catch(e){ toast(e.message,false); }
 }
 
 function switchTab(t){
-  document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.t===t));
+  document.querySelectorAll('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.t===t));
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
   $('p-'+t).classList.add('active');
   if(t==='records') loadRecords();
+  if(t==='customers') loadCustomers();
+  if(t==='upgrade') loadConfig();
+  if(t==='overview') loadOverview();
+  if(t==='status') loadStatus();
 }
 
 async function loadConfig(){
   const c = await api('/config');
-  $('a-model').value = c.agent.model||'';
+  $('a-model-select').value = c.agent.model||'deepseek-v4-flash';
   $('a-temp').value = c.agent.temperature ?? 0.7;
+  $('a-prompt').value = c.agent.system_prompt||'';
   $('a-persona').value = c.agent.extra_persona||'';
+  $('a-search').checked = !!c.agent.web_search_enabled;
+  updatePromptCount();
   $('h-enabled').checked = !!c.handoff.enabled;
   $('h-type').value = c.handoff.contact_type||'微信号';
   $('h-value').value = c.handoff.contact_value||'';
   $('h-kws').value = (c.handoff.trigger_keywords||[]).join(',');
+  $('h-auto-transfer').checked = !!c.handoff.auto_transfer;
+  $('h-auto-notify').checked = !!c.handoff.auto_notify;
+  $('h-webhook').value = c.handoff.notify_webhook||'';
+  // 升级服务配置
+  const u = c.upgrade || {};
+  $('u-enabled').checked = !!u.enabled;
+  $('u-mode').value = u.mode||'auto';
+  $('u-kws').value = (u.trigger_keywords||[]).join(',');
+  $('u-type').value = u.upgrade_type||'member';
+  $('u-userid').value = u.upgrade_userid||'';
+  $('u-chatid').value = u.upgrade_group_chat_id||'';
+  $('u-message').value = u.upgrade_message||'';
+  toggleGroupChat();
 }
+
+function updatePromptCount(){
+  const v = $('a-prompt').value;
+  $('prompt-count').textContent = v.length + ' 字符';
+}
+$('a-prompt') && $('a-prompt').addEventListener('input', updatePromptCount);
+
+function resetPrompt(){
+  $('a-prompt').value = DEFAULT_PROMPT;
+  updatePromptCount();
+  toast('已恢复默认 Prompt（需点保存生效）');
+}
+
+function insertSnippet(type){
+  const ta = $('a-prompt');
+  const templates = {
+    '角色': '\n\n## 角色设定\n你是【品牌名】的智能客服助手，名字叫小智。\n你的性格：专业、耐心、亲切。\n你的目标：帮助顾客解决问题，促成下单。\n',
+    '规则': '\n\n## 回复规则\n1. 只依据知识库信息回答，不编造。\n2. 涉及退货/退款/投诉等敏感问题，标记转人工。\n3. 每次回复判断用户意图和情绪风险。\n4. 回复简洁口语化，不超过 3 句话。\n',
+  };
+  ta.value += templates[type] || '';
+  updatePromptCount();
+  toast('已插入模板');
+}
+
 async function saveAgent(){
-  try{ await api('/agent',{method:'PUT',body:JSON.stringify({
-    model:$('a-model').value, temperature:parseFloat($('a-temp').value),
-    extra_persona:$('a-persona').value })});
-    toast('已保存，立即生效'); }catch(e){ toast(e.message,false); }
+  const body = {
+    model: $('a-model-select').value,
+    temperature: parseFloat($('a-temp').value),
+    system_prompt: $('a-prompt').value,
+    extra_persona: $('a-persona').value,
+    web_search_enabled: $('a-search').checked,
+  };
+  try{ await api('/agent',{method:'PUT',body:JSON.stringify(body)});
+    toast('已保存，立即生效'); await loadConfig(); }catch(e){ toast(e.message,false); }
 }
 async function saveHandoff(){
   try{ await api('/handoff',{method:'PUT',body:JSON.stringify({
     enabled:$('h-enabled').checked, contact_type:$('h-type').value,
     contact_value:$('h-value').value,
-    trigger_keywords:$('h-kws').value.split(',').map(s=>s.trim()).filter(Boolean) })});
+    trigger_keywords:$('h-kws').value.split(',').map(s=>s.trim()).filter(Boolean),
+    auto_transfer:$('h-auto-transfer').checked,
+    auto_notify:$('h-auto-notify').checked,
+    notify_webhook:$('h-webhook').value })});
     toast('已保存，立即生效'); }catch(e){ toast(e.message,false); }
 }
 
+// ===== 升级服务 =====
+function toggleGroupChat(){
+  const isGroup = $('u-type').value === 'group_chat';
+  $('u-groupchat-wrap').style.display = isGroup ? 'block' : 'none';
+}
+$('u-type') && $('u-type').addEventListener('change', toggleGroupChat);
+
+async function saveUpgrade(){
+  try{ await api('/upgrade',{method:'PUT',body:JSON.stringify({
+    enabled:$('u-enabled').checked,
+    mode:$('u-mode').value,
+    trigger_keywords:$('u-kws').value.split(',').map(s=>s.trim()).filter(Boolean),
+    upgrade_type:$('u-type').value,
+    upgrade_userid:$('u-userid').value,
+    upgrade_group_chat_id:$('u-chatid').value,
+    upgrade_message:$('u-message').value })});
+    toast('已保存，立即生效'); }catch(e){ toast(e.message,false); }
+}
+
+async function manualUpgrade(){
+  const uid = $('u-manual-uid').value.trim();
+  if(!uid){ toast('请输入客户ID',false); return; }
+  try{ await api('/upgrade/send',{method:'POST',body:JSON.stringify({
+    user_id:uid,
+    userid:$('u-userid').value,
+    type:$('u-type').value,
+    group_chat_id:$('u-chatid').value })});
+    toast('升级邀请已发送'); $('u-manual-uid').value=''; }catch(e){ toast(e.message,false); }
+}
+
+// ===== 知识库 =====
 async function loadKb(){
   const d = await api('/knowledge');
   const box = $('kb-list');
   if(!d.files.length){ box.innerHTML='<p class="hint">暂无知识文件</p>'; return; }
-  box.innerHTML = d.files.map(f=>`<div class="kb-item">
-    <div><b>${f.name}</b> <span class="meta">(${f.size}字节)</span>
+  box.innerHTML = d.files.map(f=>{
+    const typeTag = f.type==='upload'
+      ? '<span class="tag upload">上传文件</span>'
+      : '<span class="tag ok">文本</span>';
+    return `<div class="kb-item">
+    <div><b>${f.name}</b> ${typeTag} <span class="meta">(${f.size}字节)</span>
       <div class="meta">${(f.preview||'').replace(/</g,'&lt;')}…</div></div>
     <div><button class="ghost sm" onclick="editKb('${f.name}')">编辑</button>
       <button class="danger sm" onclick="delKb('${f.name}')">删除</button></div>
-  </div>`).join('');
+  </div>`}).join('');
 }
 async function editKb(name){
   const d = await api('/knowledge/content?name='+encodeURIComponent(name));
@@ -217,6 +631,183 @@ async function delKb(name){
     await loadKb(); toast('已删除'); }catch(e){ toast(e.message,false); }
 }
 
+// ===== 文件上传 =====
+const uploadZone = $('upload-zone');
+const fileInput = $('file-input');
+
+fileInput.addEventListener('change', async (e)=>{
+  await uploadFiles(e.target.files);
+  e.target.value = '';  // 重置以便重复上传同名文件
+});
+
+uploadZone.addEventListener('dragover', (e)=>{ e.preventDefault(); uploadZone.classList.add('dragover'); });
+uploadZone.addEventListener('dragleave', ()=>{ uploadZone.classList.remove('dragover'); });
+uploadZone.addEventListener('drop', async (e)=>{
+  e.preventDefault();
+  uploadZone.classList.remove('dragover');
+  await uploadFiles(e.dataTransfer.files);
+});
+
+async function uploadFiles(files){
+  if(!files.length) return;
+  let ok=0, fail=0;
+  for(const file of files){
+    const formData = new FormData();
+    formData.append('file', file);
+    try{
+      const r = await fetch('/admin/api/knowledge/upload',{
+        method:'POST',
+        headers:{'X-Admin-Token':TOKEN},
+        body:formData
+      });
+      if(r.ok){ ok++; } else { fail++; }
+    }catch(e){ fail++; }
+  }
+  await loadKb();
+  if(fail===0) toast(`已上传 ${ok} 个文件`);
+  else toast(`成功 ${ok} 个，失败 ${fail} 个`, false);
+}
+
+// ===== 客户管理 =====
+let _customerData = [];  // 缓存客户列表数据
+let _unreadSet = new Set();  // 未读客户ID集合
+
+async function loadCustomers(){
+  $('cust-list').innerHTML='加载中…';
+  try{
+    const d = await api('/customers');
+    _customerData = d.customers || [];
+    if(!_customerData.length){ $('cust-list').innerHTML='<p class="hint">暂无客户记录</p>'; return; }
+    renderCustomers();
+  }catch(e){ $('cust-list').innerHTML='<p class="hint">加载失败：'+e.message+'</p>'; }
+}
+
+function renderCustomers(){
+  const esc = s => (s||'').replace(/</g,'&lt;');
+  const tagE = e => e==='需预警'?'<span class="tag risk">需预警</span>'
+    : e==='不满'?'<span class="tag warn">不满</span>':'<span class="tag ok">正常</span>';
+  $('cust-list').innerHTML = '<div class="cust-grid">' + _customerData.map((c,i)=>{
+    const isUnread = _unreadSet.has(c.user_id);
+    const displayName = c.nickname || c.remark || ('用户' + (c.user_id||'').slice(-6));
+    const avatarHtml = c.avatar
+      ? `<img class="cust-avatar" src="${esc(c.avatar)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"><div class="cust-avatar placeholder" style="display:none">${esc(displayName.charAt(0)||'?')}</div>`
+      : `<div class="cust-avatar placeholder">${esc(displayName.charAt(0)||'?')}</div>`;
+    const genderText = c.gender==='男'?'♂':c.gender==='女'?'♀':'';
+    const tagsHtml = c.tags ? `<span class="cust-tag">${esc(c.tags)}</span>` : '';
+    const remarkHtml = c.remark ? `<span class="hint" style="font-size:11px;margin-left:4px">备注: ${esc(c.remark)}</span>` : '';
+    const timeStr = c.last_time ? new Date(c.last_time).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '-';
+    // 画像标签
+    const profileTags = [
+      c['购买意愿'] ? `<span class="tag ${c['购买意愿']==='高'?'ok':c['购买意愿']==='低'?'warn':''}">意愿:${esc(c['购买意愿'])}</span>` : '',
+      c['性格倾向'] ? `<span class="cust-tag">${esc(c['性格倾向'])}</span>` : '',
+      c['价格敏感度'] ? `<span class="tag ${c['价格敏感度']==='高'?'warn':''}">价格:${esc(c['价格敏感度'])}</span>` : '',
+      c['决策阶段'] ? `<span class="cust-tag">${esc(c['决策阶段'])}</span>` : '',
+      c['产品关注点'] ? `<span class="cust-tag">关注:${esc(c['产品关注点'])}</span>` : '',
+      c['沟通偏好'] ? `<span class="cust-tag">${esc(c['沟通偏好'])}</span>` : '',
+      c['情感倾向'] ? `<span class="tag ${c['情感倾向']==='消极'?'risk':c['情感倾向']==='积极'?'ok':''}">${esc(c['情感倾向'])}</span>` : '',
+    ].filter(Boolean).join(' ');
+    const profileHtml = profileTags ? `<div class="cust-meta" style="margin-top:4px">${profileTags}</div>` : '';
+    return `<div class="cust-card${isUnread?' unread':''}" id="cust-${i}">
+      <div class="cust-header" onclick="expandCustomer(${i})">
+        ${avatarHtml}
+        <div class="cust-info">
+          <div class="cust-name">
+            ${isUnread ? '<span class="cust-badge"></span>' : ''}
+            ${esc(displayName)} ${genderText} ${tagsHtml} ${remarkHtml}
+          </div>
+          <div class="cust-meta">${c.message_count} 条对话 · 最后活动 ${timeStr}</div>
+          ${profileHtml}
+        </div>
+        <span class="cust-arrow">▼</span>
+      </div>
+      <div class="cust-body">
+        <div class="msg-list">${(c.messages||[]).map(m=>{
+          const isHuman = m.question === '【人工回复】';
+          const qLabel = isHuman ? '<span class="tag upload">👥 人工回复</span> ' : '';
+          const timeStr = m.time ? new Date(m.time).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '-';
+          return `<div class="msg-item${isHuman?' human':''}">
+            <div class="msg-time">${timeStr}</div>
+            <div class="msg-q">${isHuman?'':esc(m.question)}</div>
+            <div class="msg-a">${qLabel}${esc(m.reply||'')}</div>
+            <div class="msg-tags">
+              ${m.intent&&m.intent!=='-'?`<span class="tag ok">${esc(m.intent)}</span>`:''}
+              ${tagE(m.emotion)}
+              ${m.status==='待处理'?'<span class="tag warn">待处理</span>':''}
+            </div>
+          </div>`;
+        }).join('')}</div>
+        <div class="cust-reply-bar">
+          <textarea id="cust-reply-${i}" placeholder="输入要发送给 ${esc(displayName)} 的消息…" rows="2"></textarea>
+          <div class="btns">
+            <button class="sm" onclick="sendCustReply(${i},'${esc(c.user_id)}')">发送给客户</button>
+            <button class="ghost sm" onclick="expandCustomer(${i})">收起</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }).join('') + '</div>';
+}
+
+function expandCustomer(i){
+  const card = $('cust-'+i);
+  const wasExpanded = card.classList.contains('expanded');
+  card.classList.toggle('expanded');
+  // 展开时标记已读（消除红点）
+  if(!wasExpanded){
+    const uid = _customerData[i].user_id;
+    if(_unreadSet.has(uid)){
+      _unreadSet.delete(uid);
+      card.classList.remove('unread');
+      api('/customers/'+encodeURIComponent(uid)+'/read',{method:'POST'});
+      updateUnreadDot();
+    }
+  }
+}
+
+async function sendCustReply(i, userId){
+  const content = $('cust-reply-'+i).value.trim();
+  if(!content){ toast('请输入回复内容',false); return; }
+  try{
+    await api('/human-reply',{method:'POST',body:JSON.stringify({user_id:userId,content})});
+    $('cust-reply-'+i).value='';
+    toast('已发送给客户并记录到飞书');
+    loadCustomers();  // 刷新列表，人工回复立即可见
+  }catch(e){ toast('发送失败：'+e.message,false); }
+}
+
+// ===== 红点轮询 =====
+let _unreadTimer = null;
+async function pollUnread(){
+  try{
+    const d = await api('/unread-count');
+    _unreadSet = new Set(d.unread_customers || []);
+    updateUnreadDot();
+    // 如果当前在客户tab，更新红点状态
+    const activePanel = document.querySelector('.panel.active');
+    if(activePanel && activePanel.id === 'p-customers'){
+      renderCustomers();
+    }
+  }catch(e){ /* 静默失败 */ }
+}
+
+function updateUnreadDot(){
+  const dot = $('unread-dot');
+  const count = _unreadSet.size;
+  if(count > 0){
+    dot.textContent = count > 99 ? '99+' : count;
+    dot.style.display = '';
+  } else {
+    dot.style.display = 'none';
+  }
+}
+
+function startUnreadPolling(){
+  if(_unreadTimer) clearInterval(_unreadTimer);
+  pollUnread();  // 立即执行一次
+  _unreadTimer = setInterval(pollUnread, 15000);  // 每15秒轮询
+}
+
+// ===== 交互记录 =====
 async function loadRecords(){
   $('rec-table').innerHTML='加载中…';
   try{
@@ -226,17 +817,74 @@ async function loadRecords(){
       : e==='不满'?'<span class="tag warn">不满</span>':'<span class="tag ok">正常</span>';
     const tagS = s => s==='待处理'?'<span class="tag warn">待处理</span>'
       :'<span class="tag ok">已处理</span>';
-    $('rec-table').innerHTML = `<table><thead><tr>
-      <th>时间</th><th>用户</th><th>用户问题</th><th>AI回复</th>
-      <th>意图</th><th>情绪</th><th>状态</th></tr></thead><tbody>`+
-      d.records.map(r=>`<tr>
+    const esc = s => (s||'').replace(/</g,'&lt;');
+    const isHuman = q => q === '【人工回复】';
+    $('rec-table').innerHTML = `<table><colgroup><col style="width:11%"><col style="width:9%"><col style="width:22%"><col style="width:22%"><col style="width:7%"><col style="width:7%"><col style="width:10%"><col style="width:6%"><col style="width:6%"></colgroup><thead><tr>
+      <th>时间</th><th>用户</th><th>用户问题</th><th>回复内容</th>
+      <th>意图</th><th>情绪</th><th>画像</th><th>状态</th><th>操作</th></tr></thead><tbody>`+
+      d.records.map((r,i)=>{
+        const human = isHuman(r.question);
+        const replyLabel = human ? '<span class="tag upload">人工回复</span> ' : '';
+        const rowStyle = human ? ' style="background:rgba(76,201,240,.08)"' : '';
+        const displayName = r.customer_name ? esc(r.customer_name) : esc((r.user_id||'').slice(0,10));
+        const userCell = r.customer_name
+          ? `<b>${esc(r.customer_name)}</b><br><span class="hint" style="font-size:11px">${esc((r.user_id||'').slice(0,16))}</span>`
+          : esc((r.user_id||'').slice(0,10));
+        const profileCell = [
+          r['购买意愿']?`<span class="tag ${r['购买意愿']==='高'?'ok':r['购买意愿']==='低'?'warn':''}">${esc(r['购买意愿'])}</span>`:'',
+          r['性格倾向']?`<span class="cust-tag">${esc(r['性格倾向'])}</span>`:'',
+          r['价格敏感度']?`<span class="tag ${r['价格敏感度']==='高'?'warn':''}">${esc(r['价格敏感度'])}</span>`:'',
+          r['决策阶段']?`<span class="cust-tag">${esc(r['决策阶段'])}</span>`:'',
+        ].filter(Boolean).join(' ');
+        return `<tr${rowStyle}>
         <td>${r.time?new Date(r.time).toLocaleString('zh-CN'):'-'}</td>
-        <td>${(r.user_id||'').slice(0,10)}</td>
-        <td>${(r.question||'').replace(/</g,'&lt;')}</td>
-        <td>${(r.reply||'').replace(/</g,'&lt;').slice(0,60)}</td>
-        <td>${r.intent||'-'}</td><td>${tagE(r.emotion)}</td><td>${tagS(r.status)}</td>
-      </tr>`).join('')+`</tbody></table>`;
+        <td title="${esc(r.user_id)}">${userCell}</td>
+        <td>${human?'<span style="color:var(--accent);font-weight:500">👥 '+esc(r.question)+'</span>':esc(r.question)}</td>
+        <td>${replyLabel}${esc((r.reply||'').slice(0,60))}${(r.reply||'').length>60?'…':''}</td>
+        <td>${r.intent||'-'}</td><td>${tagE(r.emotion)}</td><td>${profileCell||'-'}</td><td>${tagS(r.status)}</td>
+        <td><button class="sm" onclick="toggleReply(${i},'${esc(r.user_id)}')">人工回复</button></td>
+      </tr>
+      <tr id="reply-row-${i}" style="display:none">
+        <td colspan="9" style="background:rgba(30,38,60,.5);padding:12px">
+          <div style="display:flex;gap:8px;align-items:flex-end">
+            <div style="flex:1">
+              <label style="margin:0 0 4px;font-size:12px;color:var(--text-dim)">发送给客户的消息（直接通过微信客服通道发送，客户收到后可继续对话）</label>
+              <textarea id="reply-input-${i}" rows="2" placeholder="输入要发送给客户的内容…" style="min-height:60px"></textarea>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <button class="sm" onclick="sendHumanReply(${i})">发送</button>
+              <button class="ghost sm" onclick="document.getElementById('reply-row-${i}').style.display='none'">取消</button>
+            </div>
+          </div>
+        </td>
+      </tr>`}).join('')+`</tbody></table>`;
   }catch(e){ $('rec-table').innerHTML='<p class="hint">加载失败：'+e.message+'</p>'; }
+}
+
+let _replyUserId = {};
+function toggleReply(idx, userId){
+  const row = $('reply-row-'+idx);
+  if(row.style.display==='none'){
+    row.style.display='';
+    _replyUserId[idx] = userId;
+    setTimeout(()=>$('reply-input-'+idx).focus(), 50);
+  } else {
+    row.style.display='none';
+  }
+}
+
+async function sendHumanReply(idx){
+  const userId = _replyUserId[idx];
+  const content = $('reply-input-'+idx).value.trim();
+  if(!userId){ toast('无法获取客户ID',false); return; }
+  if(!content){ toast('请输入回复内容',false); return; }
+  try{
+    await api('/human-reply',{method:'POST',body:JSON.stringify({user_id:userId,content})});
+    $('reply-input-'+idx).value='';
+    $('reply-row-'+idx).style.display='none';
+    toast('已发送给客户并记录到飞书');
+    loadRecords();  // 刷新列表，人工回复行立即可见
+  }catch(e){ toast('发送失败：'+e.message,false); }
 }
 
 if(TOKEN) showApp();

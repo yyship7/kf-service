@@ -1,6 +1,9 @@
 #!/bin/bash
 # run_kf.sh — 一键在 Mac 本地起微信客服接入（webhook + cloudflared 隧道）
 #
+# ⚠️ 仅本地开发调试用！cloudflared --url 临时隧道不保证稳定性与固定域名。
+#    生产环境请用固定域名 + Cloudflare CDN 或 Nginx 反代 + HTTPS 证书。
+#
 # 前置：
 #   1) .env 填好 WEIXIN_KF_SECRET / WEIXIN_CALLBACK_TOKEN / WEIXIN_CALLBACK_AESKEY
 #   2) 装 cloudflared： brew install cloudflared

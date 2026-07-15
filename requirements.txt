@@ -1,21 +1,29 @@
 # 智能客服 demo — Python 依赖
 # 决策依据见 vault: 20-projects/智能客服/AGENT_SPEC.md
+# 版本约束策略：下限保证功能可用，上限防 major breaking change
 
-pydantic>=2.0          # 数据模型 / 校验
-httpx>=0.27            # 异步 HTTP：调 LLM、写飞书 Bitable
-python-dotenv>=1.0     # 读 .env 配置
+pydantic>=2.0,<3.0        # 数据模型 / 校验
+httpx>=0.27,<1.0          # 异步 HTTP：调 LLM、写飞书 Bitable
+python-dotenv>=1.0,<2.0   # 读 .env 配置
 
 # LLM SDK（自建载体，二选一或按需，先留 openai 兼容客户端）
-openai>=1.0
+openai>=1.0,<2.0
 
 # 官方微信客服接入（official_kf adapter + webhook）
-fastapi>=0.110       # webhook 服务
-uvicorn>=0.29        # ASGI 服务器
-pycryptodome>=3.20   # 企业微信回调 AES 加解密
-openpyxl>=3.1        # 读写 xlsx（指标表）
+fastapi>=0.110,<1.0     # webhook 服务
+uvicorn>=0.29,<1.0      # ASGI 服务器
+python-multipart>=0.0.6,<1.0  # 文件上传支持
+pycryptodome>=3.20,<4.0 # 企业微信回调 AES 加解密
+openpyxl>=3.1,<4.0      # 读写 xlsx（指标表）
 
 # 数据分析（指标脚本 value_metrics.py）
-pandas>=2.0
+pandas>=2.0,<3.0
+
+# agent-reach：给 AI Agent 装上互联网搜索能力（Exa 搜索 + 网页阅读）
+# 安装：pip install "git+https://github.com/Panniantong/Agent-Reach.git"
+# 还需全局安装 mcporter：npm install -g @tencent/mcporter-internal --registry=https://mirrors.tencent.com/npm
+# 配置 Exa：mcporter config add exa https://mcp.exa.ai/mcp
+agent-reach>=1.5.0
 
 # 个人号平台适配器（自测期）：wxauto —— 基于 Windows 微信 UI 自动化
 # 仅 Windows 可安装/运行；macOS 开发期用 mock adapter，勿安装此项

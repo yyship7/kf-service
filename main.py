@@ -20,10 +20,14 @@ from dotenv import load_dotenv
 
 from core.models import (StandardMessage, MessageRecord, Conversation, UserRecord,
                          Direction, ConvStatus, ResolvedBy)
+from core.logger import setup_logging, get_logger
 from agent.impl import SelfHostedAgent
 from adapters.storage.memory import MemoryStorage
 
 load_dotenv()
+setup_logging()
+
+logger = get_logger(__name__)
 
 
 def build_platform():
@@ -46,7 +50,7 @@ def build_storage():
 
 async def process_one(msg: StandardMessage, agent, storage, platform) -> None:
     """一条消息的四步主干处理（两种平台模式共用，零重复）。"""
-    print(f"用户({msg.user_id}): {msg.content}")
+    logger.info("用户(%s): %s", msg.user_id, msg.content)
 
     # ①② 调智能体：内部调 LLM，出回复 + meta 标签
     reply = await agent.handle(msg)
@@ -54,9 +58,9 @@ async def process_one(msg: StandardMessage, agent, storage, platform) -> None:
     # ③ 落库：飞书客服表按"一问一答一行"写；内存桩按消息级写
     if hasattr(storage, "save_qa"):
         ok = await storage.save_qa(msg, reply)
-        print(f"  [存储] 写飞书表 {'✅' if ok else '❌'}  "
-              f"意图={reply.meta.intent} 情绪={reply.meta.emotion_risk} "
-              f"转人工={reply.need_human}")
+        logger.info("[存储] 写飞书表 %s  意图=%s 情绪=%s 转人工=%s",
+                    '✅' if ok else '❌',
+                    reply.meta.intent, reply.meta.emotion_risk, reply.need_human)
     else:
         await storage.save_message(MessageRecord(
             msg_id=msg.msg_id, session_id=msg.session_id, direction=Direction.IN,
@@ -91,7 +95,7 @@ async def main():
 
     which = os.getenv("PLATFORM_ADAPTER", "mock")
     if which == "wxauto":
-        print("监听微信中… (Ctrl+C 退出)\n")
+        logger.info("监听微信中… (Ctrl+C 退出)\n")
         await loop.run_in_executor(None, platform.start, on_message)
     else:
         # mock：同步收集预设消息后逐条处理

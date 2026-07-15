@@ -19,3 +19,6 @@ env/
 
 # 运行时状态
 .kf_cursor
+admin_config.json
+.admin_tokens
+.kf_cursor.lock
