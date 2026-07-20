@@ -47,6 +47,13 @@ class ResolvedBy(str, Enum):
 
 # ---- 上行：标准消息事件（AGENT_SPEC §2.1）----
 
+
+class ConversationTurn(BaseModel):
+    """已成功发送给客户的历史轮次，供 Agent 恢复多轮上下文。"""
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class StandardMessage(BaseModel):
     msg_id: str
     session_id: str
@@ -64,6 +71,8 @@ class StandardMessage(BaseModel):
     customer_tags: Optional[List[str]] = None   # 客户标签列表（externalcontact API）
     # 客户画像（由 webhook 从飞书拉取后注入，供 LLM 个性化回复）
     customer_profile: Optional[dict] = None     # 最近一次画像快照
+    # None=调用方未提供持久化历史，可使用 Agent 进程内历史；[]=明确没有历史
+    conversation_history: Optional[List[ConversationTurn]] = None
 
 
 # ---- 下行：标准回复（AGENT_SPEC §2.2）----

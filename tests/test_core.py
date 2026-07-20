@@ -28,7 +28,7 @@ from adapters.storage.bitable_cs import _safe_intent, _safe_emotion
 from admin import kb_store
 from agent import impl as agent_impl
 from agent.impl import SelfHostedAgent
-from core.models import StandardMessage, Platform, MsgType
+from core.models import ConversationTurn, StandardMessage, Platform, MsgType
 
 
 # ============ wecom_crypto 加解密往返 ============
@@ -129,6 +129,26 @@ class TestRuleBased:
         reply = agent._rule_based(self._make_msg("你好啊"))
         assert reply.meta.is_fallback is True
 
+    def test_unknown_fact_is_escalated_with_friendly_message(self):
+        agent = SelfHostedAgent()
+        reply = agent._rule_based(self._make_msg("你们有哪些漆？"), {
+            "handoff": {"enabled": True, "auto_transfer": True, "trigger_keywords": []}
+        })
+        assert reply.need_human is True
+        assert "查询核实" in reply.content
+        assert "升级人工" in reply.content
+        assert "系统暂时无法处理" not in reply.content
+
+    def test_frustrated_user_is_apologized_to_and_escalated(self):
+        agent = SelfHostedAgent()
+        reply = agent._rule_based(self._make_msg("听不懂？"), {
+            "handoff": {"enabled": True, "auto_transfer": True, "trigger_keywords": []}
+        })
+        assert reply.need_human is True
+        assert "抱歉" in reply.content
+        assert reply.meta.intent == "投诉"
+        assert reply.meta.emotion_risk == "不满"
+
 
 class TestAgentRobustOutput:
     """模型输出解析失败不能直接向用户发送系统错误。"""
@@ -166,6 +186,91 @@ class TestAgentRobustOutput:
         assert SelfHostedAgent._should_web_search("你好，请介绍一下产品") is False
         assert SelfHostedAgent._should_web_search("请联网搜索今天的天气") is True
 
+    def test_chinese_question_retrieves_relevant_knowledge(self, monkeypatch, tmp_path):
+        knowledge_dir = tmp_path / "knowledge"
+        knowledge_dir.mkdir()
+        (knowledge_dir / "店铺.md").write_text(
+            "## 发货\n付款后48小时内发货。\n\n## 退货\n支持七天退货。", encoding="utf-8"
+        )
+        monkeypatch.setattr(agent_impl, "_KNOWLEDGE_DIR", knowledge_dir)
+        snippets = SelfHostedAgent()._retrieve_knowledge("什么时候发货？")
+        assert snippets
+        assert "48小时" in snippets[0]
+
+    def test_persisted_history_takes_priority_over_process_memory(self):
+        agent = SelfHostedAgent()
+        agent._append_history("s1", "旧的内存问题", "旧的内存回答")
+        msg = self._make_msg()
+        msg.conversation_history = [
+            ConversationTurn(role="user", content="持久化问题"),
+            ConversationTurn(role="assistant", content="持久化回答"),
+        ]
+        assert agent._history_for_message(msg) == [
+            {"role": "user", "content": "持久化问题"},
+            {"role": "assistant", "content": "持久化回答"},
+        ]
+
+    def test_empty_structured_reply_is_repaired_before_model_switch(self, monkeypatch):
+        calls = []
+
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                calls.append(kwargs)
+                content = ('{"reply":"","intent":"其他"}' if len(calls) == 1
+                           else "我需要进一步核实，已为您升级人工客服，请稍等。")
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=content), finish_reason="stop"
+                )])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+        registry = {
+            "deepseek-chat": {"api_key": "key", "base_url": "url", "fallback": "deepseek-v4-flash"},
+            "deepseek-v4-flash": {"api_key": "key", "base_url": "url", "fallback": "deepseek-chat"},
+            "hy3": {"api_key": "", "base_url": "url", "fallback": "deepseek-chat"},
+        }
+        monkeypatch.setattr(agent_impl, "MODEL_REGISTRY", registry)
+        monkeypatch.setattr(agent_impl, "load_config", lambda: {
+            "agent": {"model": "deepseek-chat", "temperature": 0.3, "web_search_enabled": False},
+            "handoff": {"enabled": True, "auto_transfer": True, "trigger_keywords": []},
+        })
+        agent = SelfHostedAgent()
+        monkeypatch.setattr(agent, "_get_client", lambda *_: client)
+
+        reply = asyncio.run(agent._llm_based(self._make_msg()))
+
+        assert len(calls) == 2
+        assert all(call["model"] == "deepseek-chat" for call in calls)
+        assert "核实" in reply.content
+        assert reply.need_human is True
+        assert reply.meta.is_fallback is True
+
+    def test_non_json_primary_response_can_be_repaired(self, monkeypatch):
+        contents = iter(["这不是JSON", "请使用木器漆，并注意薄涂多遍和通风。"])
+
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=next(contents)), finish_reason="stop"
+                )])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+        monkeypatch.setattr(agent_impl, "MODEL_REGISTRY", {
+            "deepseek-chat": {"api_key": "key", "base_url": "url", "fallback": None},
+            "deepseek-v4-flash": {"api_key": "", "base_url": "url", "fallback": None},
+            "hy3": {"api_key": "", "base_url": "url", "fallback": None},
+        })
+        monkeypatch.setattr(agent_impl, "load_config", lambda: {
+            "agent": {"model": "deepseek-chat", "temperature": 0.3, "web_search_enabled": False},
+            "handoff": {"enabled": True, "auto_transfer": True, "trigger_keywords": []},
+        })
+        agent = SelfHostedAgent()
+        monkeypatch.setattr(agent, "_get_client", lambda *_: client)
+
+        reply = asyncio.run(agent._llm_based(self._make_msg()))
+
+        assert "薄涂多遍" in reply.content
+        assert reply.meta.is_fallback is True
+
     def test_empty_primary_response_falls_back_to_next_model(self, monkeypatch):
         calls = []
 
@@ -193,7 +298,7 @@ class TestAgentRobustOutput:
 
         reply = asyncio.run(agent._llm_based(self._make_msg()))
 
-        assert calls == ["deepseek-v4-flash", "deepseek-chat"]
+        assert calls == ["deepseek-v4-flash", "deepseek-v4-flash", "deepseek-chat"]
         assert reply.content == "正常回复"
         assert "系统暂时无法处理" not in reply.content
 

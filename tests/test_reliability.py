@@ -16,7 +16,11 @@ from core.platform_interface import SendResult
 
 
 class FakeAgent:
+    def __init__(self):
+        self.received_history = []
+
     async def handle(self, msg):
+        self.received_history.append(list(msg.conversation_history or []))
         return StandardReply(session_id=msg.session_id, content="收到", meta=ReplyMeta(intent="其他"))
 
 
@@ -110,6 +114,47 @@ def test_slow_post_processing_does_not_block_user_reply(tmp_path):
     asyncio.run(run())
 
 
+def test_conversation_history_survives_service_restart(tmp_path):
+    async def run():
+        db_path = tmp_path / "queue.db"
+        first_agent = FakeAgent()
+        first = ReliableMessageService(first_agent, FakeStorage(), {"official_kf": FakeAdapter()}, db_path)
+        first.enqueue([make_msg(msg_id="m1", session_id="customer-1")], "official_kf")
+        await first._process_row(first._claim_ready(1)[0])
+        assert first_agent.received_history == [[]]
+
+        second_agent = FakeAgent()
+        second = ReliableMessageService(second_agent, FakeStorage(), {"official_kf": FakeAdapter()}, db_path)
+        second.enqueue([make_msg(msg_id="m2", session_id="customer-1")], "official_kf")
+        await second._process_row(second._claim_ready(1)[0])
+
+        assert [(turn.role, turn.content) for turn in second_agent.received_history[0]] == [
+            ("user", "你好"),
+            ("assistant", "收到"),
+        ]
+        history = second._load_history("official_kf", "customer-1")
+        assert [(turn.role, turn.content) for turn in history] == [
+            ("user", "你好"), ("assistant", "收到"),
+            ("user", "你好"), ("assistant", "收到"),
+        ]
+
+    asyncio.run(run())
+
+
+def test_conversation_history_is_isolated_by_platform(tmp_path):
+    db_path = tmp_path / "queue.db"
+    service = ReliableMessageService(
+        FakeAgent(), FakeStorage(),
+        {"official_kf": FakeAdapter(), "wecom_kf": FakeAdapter()}, db_path,
+    )
+    msg = make_msg(msg_id="same-id", session_id="same-user")
+    reply = StandardReply(session_id="same-user", content="公众号回复")
+    service._save_history("official_kf", msg, reply)
+
+    assert len(service._load_history("official_kf", "same-user")) == 2
+    assert service._load_history("wecom_kf", "same-user") == []
+
+
 def test_failed_send_returns_message_to_queue(tmp_path):
     async def run():
         db_path = tmp_path / "queue.db"
@@ -164,3 +209,19 @@ def test_app_context_is_reused(monkeypatch):
     second = build_app_context()
     assert first is second
     reset_app_context()
+
+
+def test_history_write_failure_does_not_resend_delivered_reply(tmp_path, monkeypatch):
+    async def run():
+        db_path = tmp_path / "queue.db"
+        adapter = FakeAdapter()
+        service = ReliableMessageService(FakeAgent(), FakeStorage(), {"official_kf": adapter}, db_path)
+        service.enqueue([make_msg()], "official_kf")
+        monkeypatch.setattr(service, "_save_history", lambda *_: (_ for _ in ()).throw(RuntimeError("disk full")))
+
+        await service._process_row(service._claim_ready(1)[0])
+
+        assert adapter.calls == 1
+        assert row_status(db_path, "m1")[0] == "done"
+
+    asyncio.run(run())

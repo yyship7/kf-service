@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import json
 import asyncio
+import re
 import subprocess
 import shutil
 from pathlib import Path
@@ -38,8 +39,9 @@ logger = get_logger(__name__)
 _PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "system.txt"
 _KNOWLEDGE_DIR = Path(__file__).parent.parent / "knowledge"
 
-# 会话上下文：每个 session_id 维护最近 N 轮对话
-_MAX_HISTORY_TURNS = 6           # 最近 3 轮（user+assistant 各一条 = 6 条）
+# 会话上下文：服务端持久化最近 10 轮；CLI 等调用方仍使用进程内历史
+_MAX_HISTORY_TURNS = 20          # user+assistant 各一条，共 10 轮
+_MAX_HISTORY_TOKENS = 4000       # 历史预算，优先保留最近消息
 _MAX_KNOWLEDGE_TOKENS = 6000     # 知识库 token 上限（粗估：1 中文字 ≈ 2 token）
 _MAX_SEARCH_RESULTS = 3          # Exa 搜索最多取 3 条结果拼入
 _SEARCH_TIMEOUT = 8              # 联网搜索仅用于明确实时查询，超时快速降级
@@ -48,6 +50,35 @@ _WEB_SEARCH_TRIGGERS = (
     "联网", "上网", "搜索", "网上查", "查一下最新", "帮我查最新",
     "查官网", "查新闻", "查天气",
 )
+_FACT_LOOKUP_TRIGGERS = (
+    "产品", "漆", "价格", "型号", "规格", "用途", "用法", "施工",
+    "工艺", "成分", "区别", "对比", "公司", "品牌", "文化", "历史",
+)
+_QUESTION_TRIGGERS = (
+    "什么", "哪些", "怎么", "如何", "多少", "哪种", "哪款", "是否",
+    "有没有", "哪里", "介绍", "区别", "对比", "为什么", "为何", "?", "？",
+)
+_FRUSTRATION_TRIGGERS = (
+    "听不懂", "没回答", "答非所问", "不满意", "投诉", "骗子", "垃圾",
+    "傻子", "生气", "经理", "赔偿",
+)
+_FOLLOWUP_PHRASES = (
+    "需要进一步核实", "需要核实", "帮您查询", "为您查询", "升级人工",
+    "转人工", "转接人工", "人工处理", "人工继续跟进",
+)
+_KNOWLEDGE_STOP_TERMS = {
+    "你们", "我们", "他们", "这个", "那个", "什么", "哪些", "怎么", "如何",
+    "一下", "请问", "可以", "有没有", "多少", "时候", "介绍", "了解", "想要",
+}
+
+_ANSWER_POLICY = """
+== 回答与异常处理规则 ==
+1. 必须直接回应用户当前问题，并结合历史理解"这个、刚才、听不懂"等指代；不得只回复欢迎语或重复提问。
+2. reply 永远不能为空。资料充分时直接回答；信息不够时应说明需要核实，并提出一个必要的澄清问题。
+3. 投诉、强烈不满、退换退款或确实无法准确处理时，礼貌说明已升级人工客服并将 need_human 设为 true。
+4. 不得向用户展示技术故障、模型异常、系统繁忙等内部信息，也不得使用"系统暂时无法处理"一类话术。
+5. 如果刚才没有回答好，应先简短致歉，再针对原问题继续回答或升级，不要重新从欢迎语开始。
+""".strip()
 
 _META_CHOICES = {
     "intent": ({"咨询价格", "投诉", "售后", "物流", "其他"}, "其他"),
@@ -144,10 +175,11 @@ class SelfHostedAgent:
             return custom
         return _PROMPT_PATH.read_text(encoding="utf-8") if _PROMPT_PATH.exists() else ""
 
-    def _build_system_prompt(self, cfg: dict, user_query: str) -> str:
+    def _build_system_prompt(self, cfg: dict, user_query: str) -> tuple[str, bool]:
         """动态构建 system prompt：
         基础人设(配置或文件) + 自定义人设追加 + 局部知识检索 + 转人工策略。"""
         base = self._get_system_prompt(cfg)
+        base += "\n\n" + _ANSWER_POLICY
 
         extra = (cfg.get("agent", {}) or {}).get("extra_persona", "").strip()
         if extra:
@@ -173,7 +205,25 @@ class SelfHostedAgent:
                      f"当用户涉及以下情况时（{kws}），或你无法准确回答时，"
                      f"need_human 置为 true，并在回复中引导用户联系人工："
                      f"{ho.get('contact_type')}：{ho.get('contact_value')}。")
-        return base
+        return base, bool(knowledge_snippets)
+
+    @staticmethod
+    def _knowledge_terms(query: str) -> set[str]:
+        """从无空格中文问句中提取2至4字片段，避免把整句连标点当成一个关键词。"""
+        terms: set[str] = set()
+        for chunk in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", query.lower()):
+            if re.fullmatch(r"[a-z0-9]+", chunk):
+                if len(chunk) >= 2:
+                    terms.add(chunk)
+                continue
+            if 2 <= len(chunk) <= 6 and chunk not in _KNOWLEDGE_STOP_TERMS:
+                terms.add(chunk)
+            for width in (2, 3, 4):
+                for index in range(max(0, len(chunk) - width + 1)):
+                    term = chunk[index:index + width]
+                    if term not in _KNOWLEDGE_STOP_TERMS:
+                        terms.add(term)
+        return terms
 
     def _retrieve_knowledge(self, query: str) -> List[str]:
         """局部知识检索：遍历 .md/.txt 文件，按关键词匹配取相关段落。
@@ -181,18 +231,10 @@ class SelfHostedAgent:
         未来可替换为向量检索。"""
         if not _KNOWLEDGE_DIR.exists():
             return []
-        snippets: List[str] = []
-        # 提取查询关键词（简单分词）
-        keywords = [w for w in query.replace("，", " ").replace("。", " ").split() if len(w) >= 2]
+        scored: list[tuple[int, str]] = []
+        keywords = self._knowledge_terms(query)
         if not keywords:
-            # 无关键词时取每个文件前 500 字作为概览
-            for f in sorted(_KNOWLEDGE_DIR.glob("*.md")):
-                text = f.read_text(encoding="utf-8", errors="ignore")[:500]
-                snippets.append(f"# {f.stem}\n{text}")
-            for f in sorted(_KNOWLEDGE_DIR.glob("*.txt")):
-                text = f.read_text(encoding="utf-8", errors="ignore")[:500]
-                snippets.append(f"# {f.stem}\n{text}")
-            return snippets
+            return []
 
         for f in sorted(_KNOWLEDGE_DIR.glob("*")):
             if f.suffix.lower() not in (".md", ".txt") or not f.is_file():
@@ -201,14 +243,14 @@ class SelfHostedAgent:
             # 按空行分段
             paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
             for para in paragraphs:
-                # 命中任一关键词即取该段
-                if any(kw in para for kw in keywords):
-                    snippet = f"# {f.stem}\n{para[:800]}"
-                    snippets.append(snippet)
-                    if len(snippets) >= 10:  # 最多 10 段
-                        break
-            if len(snippets) >= 10:
-                break
+                haystack = f"{f.stem}\n{para}".lower()
+                matched = [term for term in keywords if term in haystack]
+                if matched:
+                    score = sum(len(term) ** 2 for term in matched)
+                    scored.append((score, f"# {f.stem}\n{para[:800]}"))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        snippets = [snippet for _, snippet in scored[:10]]
+        logger.info("知识检索: query_len=%d terms=%d hits=%d", len(query), len(keywords), len(snippets))
         return snippets
 
     async def _web_search(self, query: str) -> Optional[str]:
@@ -222,7 +264,8 @@ class SelfHostedAgent:
         try:
             # 在线程池中跑 subprocess，避免阻塞事件循环
             proc = await asyncio.create_subprocess_exec(
-                mcporter, "call", f"exa.web_search_exa(query: \"{query}\", numResults: {_MAX_SEARCH_RESULTS})",
+                mcporter, "call",
+                f"exa.web_search_exa(query: {json.dumps(query, ensure_ascii=False)}, numResults: {_MAX_SEARCH_RESULTS})",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -248,6 +291,13 @@ class SelfHostedAgent:
         """只有用户明确要求联网或问题明显依赖实时信息时才进入慢速搜索路径。"""
         text = query.strip().lower()
         return any(trigger in text for trigger in _WEB_SEARCH_TRIGGERS)
+
+    @staticmethod
+    def _should_lookup_facts(query: str) -> bool:
+        """本地知识未命中时，仅对明确的店铺事实问题查询官网。"""
+        text = query.strip().lower()
+        return (any(trigger in text for trigger in _FACT_LOOKUP_TRIGGERS)
+                and any(trigger in text for trigger in _QUESTION_TRIGGERS))
 
     @staticmethod
     def _parse_model_json(raw: str | None) -> dict:
@@ -320,6 +370,22 @@ class SelfHostedAgent:
             return list(dq)
         return []
 
+    def _history_for_message(self, msg: StandardMessage) -> List[dict]:
+        """优先使用持久化历史，并按条数和Token预算保留最近内容。"""
+        if msg.conversation_history is not None:
+            source = [turn.model_dump() for turn in msg.conversation_history]
+        else:
+            source = self._get_history(msg.session_id)
+        selected: list[dict] = []
+        tokens = 0
+        for turn in reversed(source[-_MAX_HISTORY_TURNS:]):
+            turn_tokens = self._estimate_tokens(turn.get("content", "")) + 8
+            if selected and tokens + turn_tokens > _MAX_HISTORY_TOKENS:
+                break
+            selected.append(turn)
+            tokens += turn_tokens
+        return list(reversed(selected))
+
     def _append_history(self, session_id: str, user_text: str, reply_text: str) -> None:
         """把本轮 user+assistant 消息追加到会话历史。"""
         dq = self._history.get(session_id)
@@ -334,10 +400,39 @@ class SelfHostedAgent:
         has_key = any(m.get("api_key") for m in MODEL_REGISTRY.values())
         if has_key:
             return await self._llm_based(msg)
-        return self._rule_based(msg)
+        reply = self._rule_based(msg)
+        if msg.conversation_history is None:
+            self._append_history(msg.session_id, msg.content, reply.content)
+        return reply
 
-    def _rule_based(self, msg: StandardMessage) -> StandardReply:
+    @staticmethod
+    def _can_auto_transfer(cfg: dict) -> bool:
+        handoff = cfg.get("handoff", {}) or {}
+        return bool(handoff.get("enabled") and handoff.get("auto_transfer"))
+
+    @staticmethod
+    def _handoff_requested(text: str, cfg: dict) -> bool:
+        handoff = cfg.get("handoff", {}) or {}
+        return any(keyword and keyword in text for keyword in handoff.get("trigger_keywords", []))
+
+    def _ensure_followup_action(
+        self, msg: StandardMessage, reply: StandardReply, cfg: dict
+    ) -> StandardReply:
+        """话术承诺查询/升级时必须有真实人工动作，避免只安抚不处理。"""
+        frustrated = any(word in msg.content for word in _FRUSTRATION_TRIGGERS)
+        promised_followup = any(phrase in reply.content for phrase in _FOLLOWUP_PHRASES)
+        should_transfer = (frustrated or self._handoff_requested(msg.content, cfg)
+                           or (promised_followup and self._can_auto_transfer(cfg)))
+        if should_transfer:
+            reply.need_human = True
+        if frustrated:
+            reply.meta.intent = "投诉"
+            reply.meta.emotion_risk = "不满"
+        return reply
+
+    def _rule_based(self, msg: StandardMessage, cfg: Optional[dict] = None) -> StandardReply:
         """离线桩：靠关键词给出回复与标签，验证主干贯通。"""
+        cfg = cfg or load_config()
         text = msg.content
         if "退货" in text or "退款" in text:
             return StandardReply(
@@ -352,9 +447,62 @@ class SelfHostedAgent:
             return StandardReply(
                 session_id=msg.session_id, content="该商品有货，可以直接下单哦。",
                 meta=ReplyMeta(intent="其他", confidence=0.8))
+        if any(word in text for word in ("想买", "选漆", "推荐")):
+            return StandardReply(
+                session_id=msg.session_id,
+                content="可以的。请问主要用在木器、家具还是工艺品？再告诉我期望的颜色和用量，我帮您进一步确认合适的漆。",
+                meta=ReplyMeta(intent="其他", confidence=0.65, is_fallback=True,
+                               summary="需要补充用途后推荐产品"))
+        if any(word in text.lower() for word in ("你好", "hello", "hi")):
+            return StandardReply(
+                session_id=msg.session_id, content="您好，我在的。您想了解产品、用途、价格还是施工方法？",
+                meta=ReplyMeta(intent="其他", confidence=0.7, is_fallback=True))
+
+        frustrated = any(word in text for word in _FRUSTRATION_TRIGGERS)
+        factual_question = self._should_lookup_facts(text)
+        explicit_handoff = self._handoff_requested(text, cfg)
+        should_transfer = (frustrated or explicit_handoff
+                           or (factual_question and self._can_auto_transfer(cfg)))
+        if should_transfer:
+            content = ("非常抱歉，刚才没有解决好您的问题。我正在为您升级人工客服，请稍等，我们会继续跟进。"
+                       if frustrated else
+                       "这个问题我需要进一步查询核实，避免给您错误信息。我正在为您升级人工客服，请稍等。")
+        else:
+            content = ("非常抱歉，刚才没有解决好您的问题。这个情况需要人工进一步处理，请稍等。"
+                       if frustrated else
+                       "这个问题我需要进一步查询核实，避免给您错误信息。请补充具体产品名称或使用场景，我再为您确认。")
         return StandardReply(
-            session_id=msg.session_id, content="您好，请问有什么可以帮您？",
-            meta=ReplyMeta(intent="其他", confidence=0.3, is_fallback=True))
+            session_id=msg.session_id, content=content,
+            need_human=should_transfer,
+            meta=ReplyMeta(intent="投诉" if frustrated else "其他", confidence=0.3,
+                           is_fallback=True, summary="需要查询或人工继续处理",
+                           emotion_risk="不满" if frustrated else "正常"))
+
+    async def _repair_plain_reply(self, client, model: str, messages: list[dict], raw: str | None) -> str:
+        """结构化 reply 为空时，用一次简化请求恢复用户可见答案。"""
+        repair_messages = messages + [
+            {"role": "assistant", "content": raw or "{}"},
+            {"role": "user", "content": (
+                "你刚才没有给出可见答复。请结合本次问题和对话历史直接回答用户；"
+                "如果信息不足，就礼貌说明需要核实或升级人工。只输出给用户看的中文，不要输出 JSON。")},
+        ]
+        resp = await client.chat.completions.create(
+            model=model, temperature=0.2, messages=repair_messages, max_tokens=400)
+        text = (resp.choices[0].message.content or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()[1:]
+            if lines and lines[-1].strip() == "```":
+                lines.pop()
+            text = "\n".join(lines).strip()
+        if text.startswith("{"):
+            try:
+                text = str(self._parse_model_json(text).get("reply") or "").strip()
+            except (ValueError, json.JSONDecodeError):
+                pass
+        text = text.strip().strip('"')
+        if not text or text in {"{}", "null"}:
+            raise ValueError("直接回答修复仍为空")
+        return text[:4000]
 
     async def _llm_based(self, msg: StandardMessage) -> StandardReply:
         """真实 LLM：一次调用同时返回回复与全部标签(JSON)。
@@ -367,16 +515,24 @@ class SelfHostedAgent:
         temperature = (cfg.get("agent", {}) or {}).get("temperature", 0.3)
         web_search_enabled = (cfg.get("agent", {}) or {}).get("web_search_enabled", False)
 
-        system_prompt = self._build_system_prompt(cfg, msg.content)
+        system_prompt, knowledge_found = self._build_system_prompt(cfg, msg.content)
 
-        # 如果启用了联网搜索，尝试搜索补充上下文
-        if web_search_enabled and self._should_web_search(msg.content):
-            search_result = await self._web_search(msg.content)
+        # 明确要求联网，或本地知识缺失且属于官网事实问题时，定向查询官网。
+        should_search = (self._should_web_search(msg.content)
+                         or (not knowledge_found and self._should_lookup_facts(msg.content)))
+        if web_search_enabled and should_search:
+            search_query = msg.content
+            if not self._should_web_search(msg.content):
+                search_query = f"site:longtouguoqi.com.cn {msg.content}"
+            search_result = await self._web_search(search_query)
             if search_result:
                 system_prompt += f"\n\n== 联网搜索结果（仅供参考）==\n{search_result}"
+            else:
+                system_prompt += ("\n\n当前没有检索到可信资料。不要猜测；如无法准确回答，"
+                                  "请说明需要进一步核实，并将 need_human 设为 true。")
 
         # 拼接历史上下文（多轮对话）
-        history = self._get_history(msg.session_id)
+        history = self._history_for_message(msg)
         messages = [
             {"role": "system", "content": system_prompt +
              "\n\n严格输出 JSON，字段与取值约束："
@@ -411,6 +567,7 @@ class SelfHostedAgent:
             if fallback_model not in model_chain:
                 model_chain.append(fallback_model)
         last_err = None
+        repair_attempted = False
         for model in model_chain:
             model_info = MODEL_REGISTRY.get(model, {})
             api_key = model_info.get("api_key", "")
@@ -422,6 +579,8 @@ class SelfHostedAgent:
             client = self._get_client(api_key, base_url)
             started = asyncio.get_running_loop().time()
             try:
+                raw: str | None = None
+                data: dict = {}
                 resp = await client.chat.completions.create(
                     model=model,
                     temperature=temperature,
@@ -436,6 +595,23 @@ class SelfHostedAgent:
                     reply = self._reply_from_data(msg, data)
                 except (ValueError, json.JSONDecodeError) as exc:
                     last_err = exc
+                    if not repair_attempted:
+                        repair_attempted = True
+                        try:
+                            repaired_text = await self._repair_plain_reply(client, model, messages, raw)
+                            repair_data = dict(data)
+                            repair_data["reply"] = repaired_text
+                            repair_data["is_fallback"] = True
+                            reply = self._reply_from_data(msg, repair_data)
+                            reply = self._ensure_followup_action(msg, reply, cfg)
+                            logger.warning("模型 %s 的空回复已通过直接回答模式修复", model)
+                        except Exception as repair_exc:
+                            last_err = repair_exc
+                            logger.warning("模型 %s 直接回答修复失败: %s", model, repair_exc)
+                        else:
+                            if msg.conversation_history is None:
+                                self._append_history(msg.session_id, msg.content, reply.content)
+                            return reply
                     logger.warning(
                         "模型 %s 响应不可用，继续降级: finish=%s content_len=%d err=%s",
                         model, getattr(resp.choices[0], "finish_reason", None),
@@ -443,13 +619,14 @@ class SelfHostedAgent:
                     )
                     continue
 
-                self._append_history(msg.session_id, msg.content, reply.content)
-
                 if model != primary_model:
                     logger.info("主模型 %s 失败，已降级到 %s", primary_model, model)
 
                 latency_ms = int((asyncio.get_running_loop().time() - started) * 1000)
                 logger.info("LLM 调用成功: model=%s latency_ms=%d", model, latency_ms)
+                reply = self._ensure_followup_action(msg, reply, cfg)
+                if msg.conversation_history is None:
+                    self._append_history(msg.session_id, msg.content, reply.content)
                 return reply
             except Exception as e:
                 last_err = e
@@ -457,18 +634,12 @@ class SelfHostedAgent:
                 continue
 
         logger.error("所有模型均失败，走兜底: %s", last_err)
-        reply = self._rule_based(msg)
+        reply = self._rule_based(msg, cfg)
         reply.meta.is_fallback = True
-        reply.meta.summary = "LLM 不可用，已使用本地规则回复"
+        reply.meta.summary = reply.meta.summary or "已按问题类型查询、澄清或升级人工"
+        if msg.conversation_history is None:
+            self._append_history(msg.session_id, msg.content, reply.content)
         return reply
-
-    @staticmethod
-    def _fallback_reply(msg: StandardMessage, text: str) -> StandardReply:
-        """兜底回复：LLM 不可用时给用户的友好提示。"""
-        return StandardReply(
-            session_id=msg.session_id, content=text,
-            meta=ReplyMeta(intent="其他", confidence=0.0, is_fallback=True,
-                           summary="LLM 不可用，走兜底回复", emotion_risk="正常"))
 
     async def set_model(self, model_id: str) -> None:
         pass  # 模型通过管理页配置切换，此方法保留兼容接口

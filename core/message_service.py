@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from core.logger import get_logger
-from core.models import StandardMessage, StandardReply
+from core.models import ConversationTurn, StandardMessage, StandardReply
 
 logger = get_logger(__name__)
 
@@ -72,6 +72,31 @@ class ReliableMessageService:
                 )"""
             )
             conn.execute("UPDATE callback_events SET status='pending' WHERE status='processing'")
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS conversation_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    adapter_name TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    msg_id TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                    content TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE(adapter_name, msg_id, role)
+                )"""
+            )
+            history_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(conversation_history)").fetchall()
+            }
+            if "adapter_name" not in history_columns:
+                conn.execute(
+                    "ALTER TABLE conversation_history ADD COLUMN adapter_name TEXT NOT NULL DEFAULT ''"
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_history_session ON conversation_history(adapter_name, session_id, id DESC)"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_history_message ON conversation_history(adapter_name, msg_id, role)"
+            )
 
     def enqueue(self, messages: list[StandardMessage], adapter_name: str) -> int:
         now = time.time()
@@ -226,6 +251,34 @@ class ReliableMessageService:
                 )
             return rows
 
+    def _load_history(
+        self, adapter_name: str, session_id: str, max_turns: int = 20
+    ) -> list[ConversationTurn]:
+        """读取最近10轮已成功发送的问答；倒序限量后恢复时间顺序。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT role, content FROM conversation_history
+                   WHERE adapter_name=? AND session_id=? ORDER BY id DESC LIMIT ?""",
+                (adapter_name, session_id, max_turns),
+            ).fetchall()
+        return [ConversationTurn(role=row["role"], content=row["content"]) for row in reversed(rows)]
+
+    def _save_history(
+        self, adapter_name: str, msg: StandardMessage, reply: StandardReply
+    ) -> None:
+        """回复发送成功后再保存，避免把客户未收到的回复写入上下文。"""
+        now = time.time()
+        with self._connect() as conn:
+            conn.executemany(
+                """INSERT OR IGNORE INTO conversation_history
+                   (adapter_name, session_id, msg_id, role, content, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    (adapter_name, msg.session_id, msg.msg_id, "user", msg.content, now),
+                    (adapter_name, msg.session_id, msg.msg_id, "assistant", reply.content, now + 0.000001),
+                ],
+            )
+
     async def _process_row(self, row: sqlite3.Row) -> None:
         msg = StandardMessage.model_validate_json(row["payload"])
         lock = self._session_locks.setdefault(msg.session_id, asyncio.Lock())
@@ -252,6 +305,7 @@ class ReliableMessageService:
     async def _process_message(self, msg: StandardMessage, adapter_name: str, queued_at: float) -> None:
         started = time.perf_counter()
         adapter = self.adapters[adapter_name]
+        msg.conversation_history = self._load_history(adapter_name, msg.session_id)
         if hasattr(self.storage, "get_cached_customer_profile"):
             try:
                 profile = self.storage.get_cached_customer_profile(msg.user_id)
@@ -276,6 +330,14 @@ class ReliableMessageService:
         if not result or not result.ok:
             raise RuntimeError(f"平台发送失败: {getattr(result, 'error', 'unknown')}")
 
+        try:
+            self._save_history(adapter_name, msg, reply)
+        except Exception as exc:
+            logger.error(
+                "会话历史写入失败(不重发用户回复): msg_id=%s err=%s",
+                msg.msg_id, exc,
+            )
+
         send_ms = int((time.perf_counter() - send_started) * 1000)
         total_ms = int((time.perf_counter() - started) * 1000)
         queue_wait_ms = max(0, int((time.time() - queued_at) * 1000) - total_ms)
@@ -299,14 +361,6 @@ class ReliableMessageService:
             return result
 
     async def _post_process(self, msg: StandardMessage, reply: StandardReply, adapter: Any) -> None:
-        await self._enrich_customer(msg, adapter)
-        try:
-            await self.storage.save_qa(msg, reply)
-        except Exception as exc:
-            logger.error("飞书写入失败: msg_id=%s err=%s", msg.msg_id, exc)
-        if hasattr(self.storage, "remember_customer_profile"):
-            self.storage.remember_customer_profile(msg.user_id, reply)
-
         from admin.config_store import load_config
         cfg = load_config()
         handoff = cfg.get("handoff", {}) or {}
@@ -320,6 +374,14 @@ class ReliableMessageService:
                 await adapter.notify_human(msg, reply, handoff["notify_webhook"])
         except Exception as exc:
             logger.error("人工通知失败(不重发用户回复): msg_id=%s err=%s", msg.msg_id, exc)
+
+        await self._enrich_customer(msg, adapter)
+        try:
+            await self.storage.save_qa(msg, reply)
+        except Exception as exc:
+            logger.error("飞书写入失败: msg_id=%s err=%s", msg.msg_id, exc)
+        if hasattr(self.storage, "remember_customer_profile"):
+            self.storage.remember_customer_profile(msg.user_id, reply)
 
         upgrade = cfg.get("upgrade", {}) or {}
         if not upgrade.get("enabled") or not hasattr(adapter, "upgrade_service"):
