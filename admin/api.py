@@ -449,6 +449,18 @@ class CampaignSendReq(BaseModel):
 _CAMPAIGN_JOBS: dict[str, dict] = {}
 _CAMPAIGN_TASKS: set[asyncio.Task] = set()
 
+async def stop_campaign_jobs(timeout: float = 10.0) -> None:
+    """服务关闭时有限等待即时群发任务，超时后安全取消并回收。"""
+    tasks = list(_CAMPAIGN_TASKS)
+    if not tasks:
+        return
+    done, pending = await asyncio.wait(tasks, timeout=timeout)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    _CAMPAIGN_TASKS.clear()
+
 async def _run_campaign_job(job_id: str, req: CampaignSendReq) -> None:
     _CAMPAIGN_JOBS[job_id]["status"] = "running"
     try:

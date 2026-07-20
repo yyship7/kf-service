@@ -82,7 +82,7 @@ if "wx_shop_kf" in _adapters:
             corp_id=os.getenv("WX_SHOP_APPID", "").strip(),
         )
 
-from admin.api import router as admin_router
+from admin.api import router as admin_router, stop_campaign_jobs
 app.include_router(admin_router)
 
 from admin.scheduler import start_scheduler, stop_scheduler
@@ -264,6 +264,7 @@ async def admin_page():
 async def shutdown():
     """关闭各 adapter 的 HTTP 客户端，释放连接池。"""
     await _message_service.stop()
+    await stop_campaign_jobs()
     # 停止营销推广定时调度器
     await stop_scheduler()
     # 关闭所有已注册的适配器
