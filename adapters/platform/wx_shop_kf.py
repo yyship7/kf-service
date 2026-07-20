@@ -96,13 +96,6 @@ class WxShopKfAdapter:
 
     # ---- 幂等去重 ----
     def _is_processed(self, msg_id: str) -> bool:
-        if msg_id in self._processed_ids:
-            return True
-        self._processed_ids.add(msg_id)
-        if len(self._processed_ids) > self._dedup_max:
-            to_drop = len(self._processed_ids) - self._dedup_max // 2
-            for _ in range(to_drop):
-                self._processed_ids.pop()
         return False
 
     # ---- 解析回调消息（核心）----
@@ -154,10 +147,6 @@ class WxShopKfAdapter:
             if not msg_id:
                 msg_id = f"shop_{from_user}_{create_time}"
 
-            if self._is_processed(msg_id):
-                logger.info("跳过已处理消息 msg_id=%s", msg_id)
-                return out
-
             content = ""
             mtype = MsgType.TEXT
 
@@ -201,9 +190,6 @@ class WxShopKfAdapter:
         # 普通文本消息（非事件包装）
         if not msg_id:
             msg_id = f"shop_{from_user}_{create_time}"
-
-        if self._is_processed(msg_id):
-            return out
 
         content = root.findtext("Content", "")
         if not content:

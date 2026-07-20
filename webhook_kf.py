@@ -40,6 +40,7 @@ logger = get_logger(__name__)
 from app_factory import build_app_context
 from admin.config_store import load_config
 from adapters.platform.wecom_crypto import WeComCrypto
+from core.message_service import ReliableMessageService
 
 app = FastAPI()
 
@@ -49,6 +50,7 @@ _adapter = ctx["adapter"]
 _agent = ctx["agent"]
 _storage = ctx["storage"]
 _adapters = ctx.get("adapters", {"official_kf": _adapter})
+_message_service = ReliableMessageService(_agent, _storage, _adapters)
 
 _crypto = WeComCrypto(
     token=os.getenv("WEIXIN_CALLBACK_TOKEN", ""),
@@ -90,6 +92,7 @@ from admin.scheduler import start_scheduler, stop_scheduler
 async def startup():
     """服务启动时初始化后台任务。"""
     await start_scheduler()
+    await _message_service.start()
     logger.info("webhook 服务已启动，后台调度器已就绪")
 
 
@@ -104,99 +107,25 @@ async def verify(msg_signature: str, timestamp: str, nonce: str, echostr: str):
 
 @app.post("/wechat-kf")
 async def callback(request: Request, msg_signature: str, timestamp: str, nonce: str):
-    """收到新消息事件 → 拉取 → 处理 → 回复。
-    每条消息 try-catch，单条异常不影响后续消息处理。"""
+    """验签、拉取并持久入队后立即响应，业务处理由后台消费者完成。"""
     body = await request.body()
-    root = ET.fromstring(body)
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return Response(content="invalid xml", status_code=400)
     encrypt = root.findtext("Encrypt")
     plain = _crypto.decrypt_msg(msg_signature, timestamp, nonce, encrypt)
     if plain is None:
         return Response(content="signature error", status_code=403)
 
-    # 事件里带的 token，用于 sync_msg 免频率限制
-    evt = ET.fromstring(plain)
+    try:
+        evt = ET.fromstring(plain)
+    except ET.ParseError:
+        return Response(content="invalid xml", status_code=400)
     cb_token = evt.findtext("Token") or ""
 
     # 拉取新消息并逐条处理
-    try:
-        msgs = await _adapter.fetch_new_messages(cb_token)
-    except Exception as e:
-        logger.error("拉取消息失败: %s", e)
-        return Response(content="success")  # 快速返回，微信会重试
-
-    for msg in msgs:
-        try:
-            # 异步预加载客户画像（从飞书拉取历史标签，注入到 msg 供 LLM 个性化回复）
-            if hasattr(_storage, "get_customer_profile"):
-                try:
-                    profile = await _storage.get_customer_profile(msg.user_id)
-                    if profile:
-                        msg.customer_profile = profile
-                except Exception as e:
-                    logger.debug("加载客户画像失败(非致命): user=%s err=%s", msg.user_id, e)
-
-            reply = await _agent.handle(msg)
-
-            # 先发送回复给用户（核心路径，不阻塞）
-            res = await _adapter.send(reply)
-
-            # 以下操作全部异步后台执行，不阻塞用户收到回复
-            async def _post_process(msg, reply, res):
-                """后台任务：写飞书 + 转人工 + 通知 + 升级服务"""
-                try:
-                    # 写飞书（打标 + 画像存储）
-                    await _storage.save_qa(msg, reply)
-                except Exception as e:
-                    logger.error("飞书写入失败(后台): user=%s err=%s", msg.user_id, e)
-
-                cfg = load_config()
-                ho = cfg.get("handoff", {}) or {}
-
-                # 转人工
-                if reply.need_human and ho.get("auto_transfer") and hasattr(_adapter, "transfer_to_human"):
-                    transferred = await _adapter.transfer_to_human(msg.user_id)
-                    logger.info("转人工结果: user=%s ok=%s", msg.user_id, transferred)
-
-                # 通知人工
-                if ho.get("auto_notify") and ho.get("notify_webhook") and hasattr(_adapter, "notify_human"):
-                    await _adapter.notify_human(msg, reply, ho["notify_webhook"])
-
-                # 升级服务
-                upg = cfg.get("upgrade", {}) or {}
-                if upg.get("enabled") and hasattr(_adapter, "upgrade_service"):
-                    should_upgrade = False
-                    mode = upg.get("mode", "auto")
-                    if mode == "auto":
-                        if upg.get("auto_intent") and reply.meta.intent == "咨询价格":
-                            should_upgrade = True
-                    elif mode == "keyword":
-                        keywords = upg.get("trigger_keywords", [])
-                        if any(kw in msg.content for kw in keywords):
-                            should_upgrade = True
-                    if should_upgrade:
-                        upgrade_ok = await _adapter.upgrade_service(
-                            external_userid=msg.user_id,
-                            userid=upg.get("upgrade_userid", ""),
-                            type=upg.get("upgrade_type", "member"),
-                            group_chat_id=upg.get("upgrade_group_chat_id", ""),
-                        )
-                        logger.info("升级服务触发: user=%s ok=%s mode=%s",
-                                    msg.user_id, upgrade_ok, mode)
-                        if upgrade_ok and upg.get("upgrade_message"):
-                            await _adapter.send_text(msg.user_id, upg["upgrade_message"])
-
-            # 启动后台任务，不 await
-            asyncio.create_task(_post_process(msg, reply, res))
-
-            logger.info("KF %s: %s → 回复%s 意图=%s 转人工=%s",
-                        msg.user_id, msg.content[:20],
-                        '✅' if res.ok else '❌',
-                        reply.meta.intent, reply.need_human)
-        except Exception as e:
-            logger.error("处理消息失败 msg_id=%s user=%s: %s",
-                         msg.msg_id, msg.user_id, e, exc_info=True)
-            # 不中断，继续处理下一条
-
+    _message_service.enqueue_callback("official_kf", cb_token)
     return Response(content="success")  # 微信要求快速返回
 
 
@@ -204,68 +133,9 @@ async def callback(request: Request, msg_signature: str, timestamp: str, nonce: 
 # 共享消息处理函数（official_kf / wecom_kf / wx_shop_kf 共用）
 # ============================================================
 
-async def _process_messages(msgs, adapter):
-    """统一的批量消息处理：画像加载 → AI回复 → 发送 → 后台写飞书+转人工+通知。
-    可被任意适配器的回调路由复用。"""
-    for msg in msgs:
-        try:
-            if hasattr(_storage, "get_customer_profile"):
-                try:
-                    profile = await _storage.get_customer_profile(msg.user_id)
-                    if profile:
-                        msg.customer_profile = profile
-                except Exception as e:
-                    logger.debug("加载客户画像失败(非致命): user=%s err=%s", msg.user_id, e)
-
-            reply = await _agent.handle(msg)
-            res = await adapter.send(reply)
-
-            async def _post_process(msg, reply, res, adapter):
-                try:
-                    await _storage.save_qa(msg, reply)
-                except Exception as e:
-                    logger.error("飞书写入失败(后台): user=%s err=%s", msg.user_id, e)
-
-                cfg = load_config()
-                ho = cfg.get("handoff", {}) or {}
-
-                if reply.need_human and ho.get("auto_transfer") and hasattr(adapter, "transfer_to_human"):
-                    transferred = await adapter.transfer_to_human(msg.user_id)
-                    logger.info("转人工结果: user=%s ok=%s", msg.user_id, transferred)
-
-                if ho.get("auto_notify") and ho.get("notify_webhook") and hasattr(adapter, "notify_human"):
-                    await adapter.notify_human(msg, reply, ho["notify_webhook"])
-
-                upg = cfg.get("upgrade", {}) or {}
-                if upg.get("enabled") and hasattr(adapter, "upgrade_service"):
-                    should_upgrade = False
-                    mode = upg.get("mode", "auto")
-                    if mode == "auto":
-                        if upg.get("auto_intent") and reply.meta.intent == "咨询价格":
-                            should_upgrade = True
-                    elif mode == "keyword":
-                        keywords = upg.get("trigger_keywords", [])
-                        if any(kw in msg.content for kw in keywords):
-                            should_upgrade = True
-                    if should_upgrade:
-                        upgrade_ok = await adapter.upgrade_service(
-                            external_userid=msg.user_id,
-                            userid=upg.get("upgrade_userid", ""),
-                            type=upg.get("upgrade_type", "member"),
-                            group_chat_id=upg.get("upgrade_group_chat_id", ""),
-                        )
-                        if upgrade_ok and upg.get("upgrade_message"):
-                            await adapter.send_text(msg.user_id, upg["upgrade_message"])
-
-            asyncio.create_task(_post_process(msg, reply, res, adapter))
-
-            logger.info("KF %s: %s → 回复%s 意图=%s 转人工=%s",
-                        msg.user_id, msg.content[:20],
-                        '✅' if res.ok else '❌',
-                        reply.meta.intent, reply.need_human)
-        except Exception as e:
-            logger.error("处理消息失败 msg_id=%s user=%s: %s",
-                         msg.msg_id, msg.user_id, e, exc_info=True)
+def _process_messages(msgs, adapter_name: str) -> int:
+    """统一持久入队入口。"""
+    return _message_service.enqueue(msgs, adapter_name)
 
 
 # ============================================================
@@ -303,13 +173,7 @@ async def wecom_kf_callback(request: Request, msg_signature: str, timestamp: str
     if adapter is None:
         return Response(content="wecom_kf adapter not found", status_code=503)
 
-    try:
-        msgs = await adapter.fetch_new_messages(cb_token)
-    except Exception as e:
-        logger.error("wecom_kf 拉取消息失败: %s", e)
-        return Response(content="success")
-
-    await _process_messages(msgs, adapter)
+    _message_service.enqueue_callback("wecom_kf", cb_token)
     return Response(content="success")
 
 
@@ -350,7 +214,7 @@ async def wx_shop_kf_callback(request: Request, msg_signature: str, timestamp: s
 
     # 小店客服：直接从回调 XML 解析消息内容
     msgs = adapter.parse_callback_xml(plain)
-    await _process_messages(msgs, adapter)
+    _process_messages(msgs, "wx_shop_kf")
     return Response(content="success")
 
 
@@ -399,6 +263,7 @@ async def admin_page():
 @app.on_event("shutdown")
 async def shutdown():
     """关闭各 adapter 的 HTTP 客户端，释放连接池。"""
+    await _message_service.stop()
     # 停止营销推广定时调度器
     await stop_scheduler()
     # 关闭所有已注册的适配器

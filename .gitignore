@@ -22,3 +22,9 @@ env/
 admin_config.json
 .admin_tokens
 .kf_cursor.lock
+.wecom_kf_cursor
+.wecom_kf_cursor.lock
+.message_queue.db*
+.campaign_tasks
+.campaign_tasks.lock
+.campaign_scheduler.lock

@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 
 from agent.impl import SelfHostedAgent
 from adapters.platform.official_kf import OfficialKfAdapter
 from adapters.storage.bitable_cs import BitableCSStorage
 
 
+@lru_cache(maxsize=1)
 def build_app_context() -> dict:
     """统一装配 adapter / agent / storage，返回上下文字典。
     
@@ -53,3 +55,8 @@ def build_app_context() -> dict:
         adapters["wx_shop_kf"] = WxShopKfAdapter()
 
     return {"adapter": adapter, "agent": agent, "storage": storage, "adapters": adapters}
+
+
+def reset_app_context() -> None:
+    """测试或显式重载配置时清理进程内应用上下文。"""
+    build_app_context.cache_clear()

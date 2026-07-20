@@ -55,7 +55,7 @@ MODEL_REGISTRY: Dict[str, dict] = {
         "fallback": "hy3",
     },
     "hy3": {
-        "api_key": os.getenv("HUNYUAN_API_KEY", "sk-07UuPlg7SycKOclxFzaGNLlN5suEkPbwLyqJXlzakODWvrKa"),
+        "api_key": os.getenv("HUNYUAN_API_KEY", ""),
         "base_url": "https://tokenhub.tencentmaas.com/v1",
         "display_name": "腾讯混元3 (Hunyuan 3)",
         "fallback": "deepseek-v4-flash",

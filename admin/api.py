@@ -19,11 +19,12 @@ import json
 import secrets
 import time
 import asyncio
+import uuid
 from pathlib import Path
-from typing import Set
+from typing import Literal
 
 from fastapi import APIRouter, Header, HTTPException, Body, UploadFile, File
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from admin.config_store import load_config, update_section, save_config, is_default_password
 from admin import kb_store
@@ -90,10 +91,10 @@ async def get_config(x_admin_token: str | None = Header(None)):
 
 
 class AgentCfg(BaseModel):
-    model: str | None = None
-    temperature: float | None = None
-    system_prompt: str | None = None
-    extra_persona: str | None = None
+    model: Literal["deepseek-v4-flash", "hy3"] | None = None
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    system_prompt: str | None = Field(default=None, max_length=30000)
+    extra_persona: str | None = Field(default=None, max_length=10000)
     web_search_enabled: bool | None = None
 
 
@@ -118,8 +119,8 @@ class HandoffCfg(BaseModel):
 
 
 class HumanReplyReq(BaseModel):
-    user_id: str        # 客户 external_userid
-    content: str        # 人工输入的回复内容
+    user_id: str = Field(min_length=1, max_length=256)
+    content: str = Field(min_length=1, max_length=2000)
 
 
 @router.post("/human-reply")
@@ -322,8 +323,8 @@ async def upload_kb(file: UploadFile = File(...), x_admin_token: str | None = He
 @router.get("/records")
 async def get_records(x_admin_token: str | None = Header(None)):
     _check(x_admin_token)
-    from adapters.storage.bitable_cs import BitableCSStorage
-    store = BitableCSStorage()
+    from app_factory import build_app_context
+    store = build_app_context()["storage"]
     rows = await store.list_records(page_size=100)
     return {"records": rows}
 
@@ -333,8 +334,8 @@ async def get_customers(x_admin_token: str | None = Header(None)):
     """客户卡片列表：按客户分组，每个客户含消息历史。
     用于管理后台"客户"tab 的卡片展示。"""
     _check(x_admin_token)
-    from adapters.storage.bitable_cs import BitableCSStorage
-    store = BitableCSStorage()
+    from app_factory import build_app_context
+    store = build_app_context()["storage"]
     customers = await store.list_customers(page_size=500, max_pages=5)
     return {"customers": customers}
 
@@ -368,8 +369,8 @@ _BASIC_LABELS = {
 async def get_campaign_filters(x_admin_token: str | None = Header(None)):
     """获取可用的筛选条件选项（画像标签 + 基本属性）。"""
     _check(x_admin_token)
-    from adapters.storage.bitable_cs import BitableCSStorage
-    store = BitableCSStorage()
+    from app_factory import build_app_context
+    store = build_app_context()["storage"]
     customers = await store.list_customers(page_size=500, max_pages=5)
 
     # 从客户数据中提取动态值（如客户标签）
@@ -404,8 +405,8 @@ async def campaign_preview(req: dict = Body(...), x_admin_token: str | None = He
     
     特殊值 "ALL" 表示选择全部客户。"""
     _check(x_admin_token)
-    from adapters.storage.bitable_cs import BitableCSStorage
-    store = BitableCSStorage()
+    from app_factory import build_app_context
+    store = build_app_context()["storage"]
     customers = await store.list_customers(page_size=500, max_pages=5)
 
     filters = req.get("filters", [])
@@ -440,25 +441,48 @@ async def campaign_preview(req: dict = Body(...), x_admin_token: str | None = He
 
 
 class CampaignSendReq(BaseModel):
-    content: str                    # 推广消息内容
-    user_ids: list[str]             # 目标客户ID列表
-    interval_sec: int = 2           # 发送间隔（秒），防止频率限制
-    dedup_hours: int = 24           # 去重：X小时内已发过的客户跳过
+    content: str = Field(min_length=1, max_length=2000)
+    user_ids: list[str] = Field(min_length=1, max_length=200)
+    interval_sec: int = Field(default=2, ge=1, le=60)
+    dedup_hours: int = Field(default=24, ge=0, le=720)
 
+_CAMPAIGN_JOBS: dict[str, dict] = {}
+_CAMPAIGN_TASKS: set[asyncio.Task] = set()
+
+async def _run_campaign_job(job_id: str, req: CampaignSendReq) -> None:
+    _CAMPAIGN_JOBS[job_id]["status"] = "running"
+    try:
+        result = await _send_campaign(req)
+        _CAMPAIGN_JOBS[job_id].update(status="completed", result=result)
+    except Exception as exc:
+        logger.exception("营销推广后台任务失败: job_id=%s", job_id)
+        _CAMPAIGN_JOBS[job_id].update(status="failed", error=str(exc))
+
+async def _send_campaign(req: CampaignSendReq) -> dict:
+    """执行实际群发，供即时后台作业复用。"""
+    return await _campaign_send_impl(req)
 
 @router.post("/campaign/send")
 async def campaign_send(req: CampaignSendReq, x_admin_token: str | None = Header(None)):
-    """批量发送营销推广消息。
-    
-    流程：
-    1. 遍历 user_ids，逐个调用 adapter.send_text 发送
-    2. 每条间隔 interval_sec 秒，防止触发微信频率限制
-    3. 每条结果写入飞书（save_campaign_message）便于追踪
-    4. 返回逐条发送结果汇总
-    
-    注意：微信客服API有48小时窗口限制——客户最后一次互动48小时内才可主动发送。
-    超出窗口的发送会失败，结果中会标记。"""
+    """创建后台群发作业并立即返回作业ID。"""
     _check(x_admin_token)
+    job_id = uuid.uuid4().hex
+    _CAMPAIGN_JOBS[job_id] = {"id": job_id, "status": "pending", "created_at": time.time()}
+    task = asyncio.create_task(_run_campaign_job(job_id, req), name=f"campaign-{job_id}")
+    _CAMPAIGN_TASKS.add(task)
+    task.add_done_callback(_CAMPAIGN_TASKS.discard)
+    return {"accepted": True, "job_id": job_id, "status": "pending"}
+
+@router.get("/campaign/jobs/{job_id}")
+async def get_campaign_job(job_id: str, x_admin_token: str | None = Header(None)):
+    _check(x_admin_token)
+    job = _CAMPAIGN_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="群发任务不存在")
+    return job
+
+async def _campaign_send_impl(req: CampaignSendReq) -> dict:
+    """实际执行批量发送；HTTP请求不直接等待此函数。"""
     if not req.content.strip():
         raise HTTPException(status_code=400, detail="消息内容不能为空")
     if not req.user_ids:
@@ -478,8 +502,7 @@ async def campaign_send(req: CampaignSendReq, x_admin_token: str | None = Header
     dedup_set: set[str] = set()
     if req.dedup_hours > 0 and hasattr(storage, "list_records"):
         try:
-            store = BitableCSStorage()
-            rows = await store.list_records(page_size=500, max_pages=3)
+            rows = await storage.list_records(page_size=500, max_pages=3)
             cutoff = int((time.time() - req.dedup_hours * 3600) * 1000)
             for r in rows:
                 if r.get("question") == "【营销推广】" and r.get("time") and r["time"] >= cutoff:
@@ -565,15 +588,15 @@ from admin.scheduler import (
 
 
 class TaskCreateReq(BaseModel):
-    name: str                       # 任务名称
-    mode: str                       # "once" | "recurring"
-    content: str                    # 推广消息内容
-    filters: list[dict] = []        # 筛选条件
-    logic: str = "AND"             # AND/OR
-    strategy: str = "all"          # "all" | "profile"
+    name: str = Field(min_length=1, max_length=100)
+    mode: Literal["once", "recurring"]
+    content: str = Field(min_length=1, max_length=2000)
+    filters: list[dict] = Field(default_factory=list, max_length=20)
+    logic: Literal["AND", "OR"] = "AND"
+    strategy: Literal["all", "profile"] = "all"
     schedule: dict                  # once: {datetime: "..."} / recurring: {cron: {...}}
-    interval_sec: int = 2
-    dedup_hours: int = 24
+    interval_sec: int = Field(default=2, ge=1, le=60)
+    dedup_hours: int = Field(default=24, ge=0, le=720)
 
 
 @router.get("/campaign/tasks")
@@ -610,7 +633,15 @@ async def create_campaign_task(req: TaskCreateReq, x_admin_token: str | None = H
 async def update_campaign_task(task_id: str, req: dict = Body(...), x_admin_token: str | None = Header(None)):
     """更新定时任务。"""
     _check(x_admin_token)
-    updated = sched_update_task(task_id, req)
+    allowed = {"name", "content", "filters", "logic", "strategy", "schedule", "interval_sec", "dedup_hours", "mode"}
+    unknown = set(req) - allowed
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"不支持的字段: {', '.join(sorted(unknown))}")
+    current = next((task for task in sched_list_tasks() if task.get("id") == task_id), None)
+    if not current:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    validated = TaskCreateReq.model_validate({**current, **req})
+    updated = sched_update_task(task_id, validated.model_dump())
     if not updated:
         raise HTTPException(status_code=404, detail="任务不存在")
     return {"ok": True, "task": updated}
@@ -654,8 +685,8 @@ async def get_unread_count(x_admin_token: str | None = Header(None)):
     """获取有新消息的客户数量（红点用）。
     逻辑：对比飞书表最新记录时间与服务端记录的最后已读时间。"""
     _check(x_admin_token)
-    from adapters.storage.bitable_cs import BitableCSStorage
-    store = BitableCSStorage()
+    from app_factory import build_app_context
+    store = build_app_context()["storage"]
     customers = await store.list_customers(page_size=100, max_pages=2)
     unread_count = 0
     unread_customers = []

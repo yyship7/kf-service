@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional, List
+from typing import Optional, List, Literal
 
 from pydantic import BaseModel, Field
 
@@ -70,26 +70,26 @@ class StandardMessage(BaseModel):
 
 class ReplyMeta(BaseModel):
     """供存储/指标用。Agent 一次 LLM 调用顺带产出的标签（打标策略）。"""
-    intent: Optional[str] = None
-    confidence: Optional[float] = None
+    intent: Optional[Literal["咨询价格", "投诉", "售后", "物流", "其他"]] = None
+    confidence: Optional[float] = Field(default=None, ge=0, le=1)
     is_fallback: bool = False
     summary: Optional[str] = None       # 会话总结（飞书表"会话总结"列）
-    emotion_risk: Optional[str] = None  # 情绪风险 低/中/高（飞书表"情绪风险"列）
+    emotion_risk: Optional[Literal["正常", "不满", "需预警"]] = None
     # ---- 客户画像标签（由 LLM 在回复时顺带产出，零额外调用成本）----
-    purchase_intent: Optional[str] = None       # 购买意愿: 高/中/低/无
-    personality: Optional[str] = None            # 性格倾向: 急躁型/温和型/犹豫型/理性型
-    communication_pref: Optional[str] = None     # 沟通偏好: 简洁/详细/友好/专业
-    product_focus: Optional[str] = None          # 产品关注点: 价格/质量/功能/服务/其他
-    price_sensitivity: Optional[str] = None      # 价格敏感度: 高/中/低
-    decision_stage: Optional[str] = None         # 决策阶段: 认知/考虑/对比/决策/复购
-    service_pref: Optional[str] = None           # 服务偏好: 自助/人工/混合
-    sentiment: Optional[str] = None              # 情感倾向: 积极/中性/消极
+    purchase_intent: Optional[Literal["高", "中", "低", "无"]] = None
+    personality: Optional[Literal["急躁型", "温和型", "犹豫型", "理性型"]] = None
+    communication_pref: Optional[Literal["简洁", "详细", "友好", "专业"]] = None
+    product_focus: Optional[Literal["价格", "质量", "功能", "服务", "其他"]] = None
+    price_sensitivity: Optional[Literal["高", "中", "低"]] = None
+    decision_stage: Optional[Literal["认知", "考虑", "对比", "决策", "复购"]] = None
+    service_pref: Optional[Literal["自助", "人工", "混合"]] = None
+    sentiment: Optional[Literal["积极", "中性", "消极"]] = None
 
 
 class StandardReply(BaseModel):
     session_id: str
     msg_type: MsgType = MsgType.TEXT
-    content: str
+    content: str = Field(min_length=1, max_length=4000)
     need_human: bool = False          # true = 需转人工
     meta: ReplyMeta = Field(default_factory=ReplyMeta)
 

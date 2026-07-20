@@ -74,6 +74,7 @@ class WeComKfAdapter:
         self._dedup_max = 5000
         self._customer_cache: dict = {}
         self._customer_cache_ttl = 1800
+        self._pending_cursor = ""
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -124,14 +125,13 @@ class WeComKfAdapter:
 
     # ---- 幂等去重 ----
     def _is_processed(self, msg_id: str) -> bool:
-        if msg_id in self._processed_ids:
-            return True
-        self._processed_ids.add(msg_id)
-        if len(self._processed_ids) > self._dedup_max:
-            to_drop = len(self._processed_ids) - self._dedup_max // 2
-            for _ in range(to_drop):
-                self._processed_ids.pop()
         return False
+
+    def commit_cursor(self) -> None:
+        """仅在消息已持久入队后推进平台游标。"""
+        if self._pending_cursor:
+            self._save_cursor(self._pending_cursor)
+            self._pending_cursor = ""
 
     # ---- 拉消息：收到回调后调用 ----
     async def fetch_new_messages(self, callback_token: str = "") -> List[StandardMessage]:
@@ -152,15 +152,13 @@ class WeComKfAdapter:
                 d = r.json()
             except Exception as e:
                 logger.error("wecom_kf sync_msg 网络异常: %s", e)
-                break
+                raise RuntimeError("wecom_kf sync_msg 网络异常") from e
             if d.get("errcode") != 0:
                 logger.error("wecom_kf sync_msg 失败: %s", d)
-                break
+                raise RuntimeError(f"wecom_kf sync_msg 失败: {d}")
             for m in d.get("msg_list", []):
                 if m.get("origin") == 3 and m.get("msgtype") == "text":
                     msg_id = m["msgid"]
-                    if self._is_processed(msg_id):
-                        continue
                     cust_info = await self.get_customer_info(m["external_userid"])
                     out.append(StandardMessage(
                         msg_id=msg_id,
@@ -174,7 +172,7 @@ class WeComKfAdapter:
                         customer_avatar=cust_info.get("avatar") if cust_info else None,
                     ))
             cursor = d.get("next_cursor", cursor)
-            self._save_cursor(cursor)
+            self._pending_cursor = cursor
             if d.get("has_more") != 1:
                 break
         return out

@@ -13,6 +13,8 @@ import json
 import time
 import asyncio
 import logging
+import os
+import fcntl
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,8 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _TASKS_FILE = Path(__file__).parent.parent / ".campaign_tasks"
+_TASKS_LOCK = Path(__file__).parent.parent / ".campaign_tasks.lock"
+_EXEC_LOCK = Path(__file__).parent.parent / ".campaign_scheduler.lock"
 _SCAN_INTERVAL = 30  # 秒
 
 
@@ -31,7 +35,13 @@ def _load_tasks() -> list[dict]:
 
 
 def _save_tasks(tasks: list[dict]) -> None:
-    _TASKS_FILE.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+    _TASKS_LOCK.touch(exist_ok=True)
+    with open(_TASKS_LOCK, "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        temp = _TASKS_FILE.with_suffix(".tmp")
+        temp.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, _TASKS_FILE)
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
 def _new_task_id() -> str:
@@ -195,6 +205,22 @@ async def _scheduler_loop():
 
 async def _scan_and_execute():
     """扫描到期任务并执行。"""
+    _EXEC_LOCK.touch(exist_ok=True)
+    lock_file = open(_EXEC_LOCK, "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return
+    try:
+        await _scan_and_execute_locked()
+    finally:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+        lock_file.close()
+
+
+async def _scan_and_execute_locked():
+    """持有跨进程租约时扫描并执行到期任务。"""
     tasks = _load_tasks()
     now = datetime.now()
 
@@ -211,6 +237,16 @@ async def _scan_and_execute():
             continue
 
         if next_dt <= now:
+            # 先持久化执行租约，避免进程在群发中途崩溃后重复执行同一批次
+            if task["mode"] == "once":
+                reservation = {"enabled": False, "next_run": None, "last_run": now.isoformat()}
+            else:
+                reservation = {
+                    "next_run": _calc_cron_next(now, task["schedule"].get("cron", {})),
+                    "last_run": now.isoformat(),
+                }
+            update_task(task["id"], reservation)
+
             # 到期，执行
             logger.info("定时任务到期执行: id=%s name=%s", task["id"], task["name"])
             try:
@@ -221,7 +257,6 @@ async def _scan_and_execute():
 
             # 更新任务状态
             updates = {
-                "last_run": now.isoformat(),
                 "last_result": result,
                 "run_count": task.get("run_count", 0) + 1,
             }
@@ -229,16 +264,12 @@ async def _scan_and_execute():
                 # 单次任务执行完后自动禁用
                 updates["enabled"] = False
                 updates["next_run"] = None
-            else:
-                # 周期性任务计算下次运行
-                updates["next_run"] = _calc_cron_next(now, task["schedule"].get("cron", {}))
             update_task(task["id"], updates)
 
 
 async def _execute_campaign(task: dict) -> dict:
     """执行单个营销推广任务：筛选客户 + 发送消息。"""
     from app_factory import build_app_context
-    from adapters.storage.bitable_cs import BitableCSStorage
 
     ctx = build_app_context()
     adapter = ctx["adapter"]
@@ -248,8 +279,7 @@ async def _execute_campaign(task: dict) -> dict:
         return {"error": "当前平台不支持主动发送消息", "success": 0, "failed": 0, "total": 0}
 
     # 筛选目标客户
-    store = BitableCSStorage()
-    customers = await store.list_customers(page_size=500, max_pages=5)
+    customers = await storage.list_customers(page_size=500, max_pages=5)
 
     filters = task.get("filters", [])
     logic = task.get("logic", "AND")
@@ -289,7 +319,7 @@ async def _execute_campaign(task: dict) -> dict:
     dedup_set: set[str] = set()
     if dedup_hours > 0:
         try:
-            rows = await store.list_records(page_size=500, max_pages=3)
+            rows = await storage.list_records(page_size=500, max_pages=3)
             cutoff = int((time.time() - dedup_hours * 3600) * 1000)
             for r in rows:
                 if r.get("question") == "【营销推广】" and r.get("time") and r["time"] >= cutoff:

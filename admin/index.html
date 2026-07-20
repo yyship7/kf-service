@@ -1141,9 +1141,17 @@ async function sendCampaign(){
   $('camp-result').innerHTML = '<p class="hint">正在发送中，请勿关闭页面…</p>';
 
   try{
-    const d = await api('/campaign/send',{method:'POST',body:JSON.stringify({
+    let d = await api('/campaign/send',{method:'POST',body:JSON.stringify({
       content, user_ids: userIds, interval_sec: interval, dedup_hours: dedup
     })});
+    if(d.job_id){
+      while(d.status === 'pending' || d.status === 'running'){
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        d = await api('/campaign/jobs/'+d.job_id);
+      }
+      if(d.status === 'failed') throw new Error(d.error||'后台发送失败');
+      d = d.result;
+    }
 
     const successRate = d.total > 0 ? Math.round(d.success/d.total*100) : 0;
     let html = `<div style="padding:16px;background:rgba(15,20,35,.4);border-radius:12px;border:1px solid var(--border-glow)">
