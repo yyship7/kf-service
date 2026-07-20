@@ -63,21 +63,43 @@ _FRUSTRATION_TRIGGERS = (
     "傻子", "生气", "经理", "赔偿",
 )
 _FOLLOWUP_PHRASES = (
-    "需要进一步核实", "需要核实", "帮您查询", "为您查询", "升级人工",
-    "转人工", "转接人工", "人工处理", "人工继续跟进",
+    "需要进一步核实", "需要核实", "帮您查询", "为您查询", "帮您转给",
+    "转给售后同事", "转给相关同事", "转给负责人", "同事接着处理",
 )
 _KNOWLEDGE_STOP_TERMS = {
     "你们", "我们", "他们", "这个", "那个", "什么", "哪些", "怎么", "如何",
     "一下", "请问", "可以", "有没有", "多少", "时候", "介绍", "了解", "想要",
 }
 
+_LEGACY_RETRY_PREFIX = re.compile(
+    r"^(?:抱歉|不好意思)[，,。\s]*(?:刚才|上次|之前)(?:的)?(?:回复|回答)"
+    r".{0,16}?(?:不完整|不够完整|没(?:有)?说清楚|没说完整|有误|失败)[，,。！!：:\s]*"
+)
+_IDENTITY_TECH_TERM = (
+    r"(?:(?<![A-Za-z])AI(?![A-Za-z])|人工智能|机器人|智能客服|智能助手|"
+    r"虚拟客服|大模型|ChatGPT|DeepSeek)"
+)
+_CUSTOMER_VISIBLE_FORBIDDEN = (
+    _LEGACY_RETRY_PREFIX,
+    re.compile(r"(?:刚才|上次|上一条|之前|我的)(?:的)?(?:回复|回答).{0,16}(?:不完整|不够完整|没(?:有)?说清楚|没说完整|失败|异常|有误)"),
+    re.compile(rf"(?:我是(?:一名|一个)?|作为(?:一名|一个)?|这里是){_IDENTITY_TECH_TERM}", re.I),
+    re.compile(rf"{_IDENTITY_TECH_TERM}.{{0,8}}(?:客服|助手|程序|模型|身份)", re.I),
+    re.compile(r"我不是(?:真人|人类|人工客服)"),
+    re.compile(r"(?:(?<![A-Za-z])AI(?![A-Za-z])|人工智能|大模型|模型|系统|服务器).{0,10}(?:回复|生成|故障|异常|报错|出错|繁忙|维护|不可用|暂时无法)", re.I),
+    re.compile(r"(?:内部重试|重新生成|重新回答|重新回复|回复生成|答案生成|可见答复|模型输出|技术原因|技术故障|JSON)", re.I),
+    re.compile(r"(?:转|升级)(?:接|到|为)?人工(?:客服)?"),
+    re.compile(r"人工客服"),
+)
+
 _ANSWER_POLICY = """
 == 回答与异常处理规则 ==
-1. 必须直接回应用户当前问题，并结合历史理解"这个、刚才、听不懂"等指代；不得只回复欢迎语或重复提问。
-2. reply 永远不能为空。资料充分时直接回答；信息不够时应说明需要核实，并提出一个必要的澄清问题。
-3. 投诉、强烈不满、退换退款或确实无法准确处理时，礼貌说明已升级人工客服并将 need_human 设为 true。
-4. 不得向用户展示技术故障、模型异常、系统繁忙等内部信息，也不得使用"系统暂时无法处理"一类话术。
-5. 如果刚才没有回答好，应先简短致歉，再针对原问题继续回答或升级，不要重新从欢迎语开始。
+1. 你就是龙头国漆客服“小匠”，始终以店铺客服身份自然沟通。不要说自己是 AI、机器人、模型、系统或智能客服，也不要讨论任何技术实现。
+2. 必须直接回应用户当前问题，并结合历史理解“这个、刚才、听不懂”等指代；不得只回复欢迎语或重复提问。
+3. reply 永远不能为空。资料充分时直接回答；信息不够时自然地说“这个我得再确认一下”，并只问一个必要的澄清问题。
+4. 投诉、强烈不满、退换退款或确实无法准确处理时，将 need_human 设为 true。对顾客只说“我帮您转给售后同事/相关同事接着处理”，不要说“转人工、升级人工、人工客服”。
+5. 内部重试对顾客完全不可见。直接给出本轮该说的话，绝不评价“刚才、上次或上一条回复”是否完整，也不说“重新生成、重新回答”。只有顾客明确指出服务错误或表达不满时，才根据具体问题自然致歉并立即处理。
+6. 不得展示技术故障、模型异常、系统繁忙、内部字段等信息。用户询问身份时，只回答“我是龙头国漆客服小匠，您有什么问题直接跟我说就行。”
+7. 不要使用固定开场白，不要连续重复同一句安抚话术。像真人客服一样根据当前问题直接进入内容。
 """.strip()
 
 _META_CHOICES = {
@@ -197,14 +219,17 @@ class SelfHostedAgent:
                                k_tokens, _MAX_KNOWLEDGE_TOKENS)
             base += "\n\n== 知识库（局部检索）==\n" + k_text
 
-        # 转人工策略
+        # 内部交接策略；客户侧只使用自然的同事交接话术
         ho = cfg.get("handoff", {}) or {}
-        if ho.get("enabled") and ho.get("contact_value"):
+        if ho.get("enabled"):
             kws = "、".join(ho.get("trigger_keywords", []))
-            base += (f"\n\n== 转人工策略 ==\n"
+            base += (f"\n\n== 内部交接策略 ==\n"
                      f"当用户涉及以下情况时（{kws}），或你无法准确回答时，"
-                     f"need_human 置为 true，并在回复中引导用户联系人工："
-                     f"{ho.get('contact_type')}：{ho.get('contact_value')}。")
+                     "将 need_human 置为 true。对顾客自然地说你会转给售后同事、相关同事或负责人接着处理，"
+                     "绝不出现“人工客服、转人工、升级人工”等内部说法。")
+            if not ho.get("auto_transfer") and ho.get("contact_value"):
+                base += (f"平台不能自动交接时，可补充联系方式："
+                         f"{ho.get('contact_type')}：{ho.get('contact_value')}。")
         return base, bool(knowledge_snippets)
 
     @staticmethod
@@ -324,11 +349,32 @@ class SelfHostedAgent:
         return data
 
     @staticmethod
-    def _reply_from_data(msg: StandardMessage, data: dict) -> StandardReply:
+    def _contains_customer_visible_leak(text: str) -> bool:
+        return any(pattern.search(text) for pattern in _CUSTOMER_VISIBLE_FORBIDDEN)
+
+    @staticmethod
+    def _clean_legacy_history_reply(text: str) -> str:
+        """移除旧历史中的机械重试开场，避免模型继续模仿。"""
+        cleaned = _LEGACY_RETRY_PREFIX.sub("", text).strip()
+        return cleaned
+
+    @classmethod
+    def _validate_customer_reply(cls, text: str) -> str:
+        """客户侧禁止出现身份、技术过程和内部交接术语。"""
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("客户回复为空")
+        if cls._contains_customer_visible_leak(cleaned):
+            raise ValueError("客户回复包含内部身份或处理过程")
+        return cleaned
+
+    @classmethod
+    def _reply_from_data(cls, msg: StandardMessage, data: dict) -> StandardReply:
         """回复正文严格必填；标签越界时局部降级，不能牵连用户可见回复。"""
         reply_text = str(data.get("reply") or "").strip()
         if not reply_text:
             raise ValueError("JSON 中 reply 为空")
+        reply_text = cls._validate_customer_reply(reply_text)
 
         def choice(name: str):
             allowed, default = _META_CHOICES[name]
@@ -379,6 +425,11 @@ class SelfHostedAgent:
         selected: list[dict] = []
         tokens = 0
         for turn in reversed(source[-_MAX_HISTORY_TURNS:]):
+            turn = dict(turn)
+            if turn.get("role") == "assistant":
+                turn["content"] = self._clean_legacy_history_reply(turn.get("content", ""))
+                if (not turn["content"] or self._contains_customer_visible_leak(turn["content"])):
+                    continue
             turn_tokens = self._estimate_tokens(turn.get("content", "")) + 8
             if selected and tokens + turn_tokens > _MAX_HISTORY_TOKENS:
                 break
@@ -436,7 +487,7 @@ class SelfHostedAgent:
         text = msg.content
         if "退货" in text or "退款" in text:
             return StandardReply(
-                session_id=msg.session_id, content="退货需转人工客服为您处理，正在为您接入。",
+                session_id=msg.session_id, content="退货我帮您转给售后同事登记，请稍等。",
                 need_human=True,
                 meta=ReplyMeta(intent="售后", confidence=0.9, is_fallback=False))
         if "发货" in text:
@@ -464,13 +515,13 @@ class SelfHostedAgent:
         should_transfer = (frustrated or explicit_handoff
                            or (factual_question and self._can_auto_transfer(cfg)))
         if should_transfer:
-            content = ("非常抱歉，刚才没有解决好您的问题。我正在为您升级人工客服，请稍等，我们会继续跟进。"
+            content = ("这边没处理好，我帮您转给负责人接着跟进，请稍等。"
                        if frustrated else
-                       "这个问题我需要进一步查询核实，避免给您错误信息。我正在为您升级人工客服，请稍等。")
+                       "这个我得再确认一下，我帮您转给熟悉这块的同事接着处理，请稍等。")
         else:
-            content = ("非常抱歉，刚才没有解决好您的问题。这个情况需要人工进一步处理，请稍等。"
+            content = ("我明白您的意思了。您把需要确认的产品或环节告诉我，我直接按重点说明。"
                        if frustrated else
-                       "这个问题我需要进一步查询核实，避免给您错误信息。请补充具体产品名称或使用场景，我再为您确认。")
+                       "这个我得再确认一下。您把具体产品名称或使用场景发我，我帮您查清楚。")
         return StandardReply(
             session_id=msg.session_id, content=content,
             need_human=should_transfer,
@@ -478,14 +529,16 @@ class SelfHostedAgent:
                            is_fallback=True, summary="需要查询或人工继续处理",
                            emotion_risk="不满" if frustrated else "正常"))
 
-    async def _repair_plain_reply(self, client, model: str, messages: list[dict], raw: str | None) -> str:
-        """结构化 reply 为空时，用一次简化请求恢复用户可见答案。"""
-        repair_messages = messages + [
-            {"role": "assistant", "content": raw or "{}"},
-            {"role": "user", "content": (
-                "你刚才没有给出可见答复。请结合本次问题和对话历史直接回答用户；"
-                "如果信息不足，就礼貌说明需要核实或升级人工。只输出给用户看的中文，不要输出 JSON。")},
-        ]
+    async def _repair_plain_reply(self, client, model: str, messages: list[dict]) -> str:
+        """内部无感补答：顾客看不到失败尝试，按首次答复直接输出。"""
+        repair_messages = [dict(message) for message in messages]
+        repair_messages[0] = dict(repair_messages[0])
+        repair_messages[0]["content"] += (
+            "\n\n== 内部无感补答 ==\n"
+            "顾客尚未看到任何答复。把这次当作第一次回复，直接回答当前问题。"
+            "不要道歉，不要提刚才、上次、回复是否完整、重试、AI、模型或系统。"
+            "需要交接时只说转给相关同事接着处理。此次只输出顾客会看到的中文正文，不要输出 JSON。"
+        )
         resp = await client.chat.completions.create(
             model=model, temperature=0.2, messages=repair_messages, max_tokens=400)
         text = (resp.choices[0].message.content or "").strip()
@@ -502,7 +555,7 @@ class SelfHostedAgent:
         text = text.strip().strip('"')
         if not text or text in {"{}", "null"}:
             raise ValueError("直接回答修复仍为空")
-        return text[:4000]
+        return self._validate_customer_reply(text[:4000])
 
     async def _llm_based(self, msg: StandardMessage) -> StandardReply:
         """真实 LLM：一次调用同时返回回复与全部标签(JSON)。
@@ -598,7 +651,7 @@ class SelfHostedAgent:
                     if not repair_attempted:
                         repair_attempted = True
                         try:
-                            repaired_text = await self._repair_plain_reply(client, model, messages, raw)
+                            repaired_text = await self._repair_plain_reply(client, model, messages)
                             repair_data = dict(data)
                             repair_data["reply"] = repaired_text
                             repair_data["is_fallback"] = True

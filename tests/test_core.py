@@ -109,7 +109,8 @@ class TestRuleBased:
     def test_refund(self):
         agent = SelfHostedAgent()
         reply = agent._rule_based(self._make_msg("我要退货"))
-        assert "转人工" in reply.content
+        assert "售后同事" in reply.content
+        assert "人工客服" not in reply.content
         assert reply.need_human is True
         assert reply.meta.intent == "售后"
 
@@ -135,17 +136,20 @@ class TestRuleBased:
             "handoff": {"enabled": True, "auto_transfer": True, "trigger_keywords": []}
         })
         assert reply.need_human is True
-        assert "查询核实" in reply.content
-        assert "升级人工" in reply.content
+        assert "再确认" in reply.content
+        assert "同事接着处理" in reply.content
+        assert "人工" not in reply.content
         assert "系统暂时无法处理" not in reply.content
 
-    def test_frustrated_user_is_apologized_to_and_escalated(self):
+    def test_frustrated_user_is_naturally_acknowledged_and_escalated(self):
         agent = SelfHostedAgent()
         reply = agent._rule_based(self._make_msg("听不懂？"), {
             "handoff": {"enabled": True, "auto_transfer": True, "trigger_keywords": []}
         })
         assert reply.need_human is True
-        assert "抱歉" in reply.content
+        assert "没处理好" in reply.content
+        assert "负责人" in reply.content
+        assert "回复不完整" not in reply.content
         assert reply.meta.intent == "投诉"
         assert reply.meta.emotion_risk == "不满"
 
@@ -182,6 +186,39 @@ class TestAgentRobustOutput:
         assert reply.meta.confidence == 1.0
         assert reply.meta.emotion_risk == "正常"
 
+    @pytest.mark.parametrize("text", [
+        "抱歉，刚才的回复不完整，我重新回答一下。",
+        "很抱歉，上次的回答不够完整。",
+        "我是一个智能助手，可以继续为您服务。",
+        "当前系统繁忙，请稍后再试。",
+        "作为AI，我不能确定这个问题。",
+        "我帮您转人工客服处理。",
+    ])
+    def test_customer_visible_internal_language_is_rejected(self, text):
+        with pytest.raises(ValueError, match="内部身份或处理过程"):
+            SelfHostedAgent._reply_from_data(self._make_msg(), {"reply": text})
+
+    @pytest.mark.parametrize("text", [
+        "这款木器漆建议薄涂多遍，每遍干透后再继续。",
+        "这款漆可以配合机器人喷涂，先调好黏度。",
+        "PAINT系列需要先做小样测试。",
+    ])
+    def test_normal_customer_language_is_not_blocked(self, text):
+        reply = SelfHostedAgent._reply_from_data(self._make_msg(), {"reply": text})
+        assert reply.content == text
+
+    def test_legacy_retry_prefix_is_removed_from_history(self):
+        agent = SelfHostedAgent()
+        msg = self._make_msg()
+        msg.conversation_history = [
+            ConversationTurn(role="user", content="木器漆怎么刷？"),
+            ConversationTurn(
+                role="assistant",
+                content="抱歉，刚才的回复不完整，木器漆要薄涂多遍。",
+            ),
+        ]
+        assert agent._history_for_message(msg)[-1]["content"] == "木器漆要薄涂多遍。"
+
     def test_web_search_only_for_explicit_realtime_queries(self):
         assert SelfHostedAgent._should_web_search("你好，请介绍一下产品") is False
         assert SelfHostedAgent._should_web_search("请联网搜索今天的天气") is True
@@ -217,7 +254,7 @@ class TestAgentRobustOutput:
             async def create(self, **kwargs):
                 calls.append(kwargs)
                 content = ('{"reply":"","intent":"其他"}' if len(calls) == 1
-                           else "我需要进一步核实，已为您升级人工客服，请稍等。")
+                           else "这个我得再确认一下，我帮您转给相关同事接着处理。")
                 return SimpleNamespace(choices=[SimpleNamespace(
                     message=SimpleNamespace(content=content), finish_reason="stop"
                 )])
@@ -240,9 +277,16 @@ class TestAgentRobustOutput:
 
         assert len(calls) == 2
         assert all(call["model"] == "deepseek-chat" for call in calls)
-        assert "核实" in reply.content
+        assert "再确认" in reply.content
+        assert "相关同事" in reply.content
+        assert "抱歉" not in reply.content
+        assert "回复" not in reply.content
         assert reply.need_human is True
         assert reply.meta.is_fallback is True
+        repair_messages = calls[1]["messages"]
+        assert all(message.get("content") != '{"reply":"","intent":"其他"}'
+                   for message in repair_messages)
+        assert "顾客尚未看到任何答复" in repair_messages[0]["content"]
 
     def test_non_json_primary_response_can_be_repaired(self, monkeypatch):
         contents = iter(["这不是JSON", "请使用木器漆，并注意薄涂多遍和通风。"])

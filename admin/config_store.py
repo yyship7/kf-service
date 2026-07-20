@@ -40,7 +40,7 @@ _DEFAULTS: Dict[str, Any] = {
         "contact_type": "微信号",       # 电话 / 微信号
         "contact_value": "",           # 具体号码
         "trigger_keywords": ["投诉", "退货", "退款", "人工", "换货"],
-        "reply_template": "这个问题需要人工客服为您处理，请联系 {contact_type}：{contact_value}",
+        "reply_template": "这个我帮您转给相关同事接着处理，也可以通过{contact_type}联系：{contact_value}",
         "auto_transfer": True,         # need_human=true 时自动调用微信客服转人工API
         "notify_webhook": "",          # 企业微信群机器人 webhook URL，每条AI回复后推送对话摘要
         "auto_notify": True,           # 每条AI回复后自动通知人工（群机器人）
