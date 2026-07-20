@@ -223,10 +223,23 @@ async def health():
     """深度健康检查：探测各依赖项连通性。"""
     checks = {"status": "ok"}
 
-    # LLM key 是否配置（检查模型注册表中是否有任一模型配了 key）
+    # LLM 配置：区分“所选模型可用”和“只能依赖备用模型”
     from agent.impl import MODEL_REGISTRY
-    has_key = any(m.get("api_key") for m in MODEL_REGISTRY.values())
-    checks["llm"] = "ok" if has_key else "missing_key"
+    agent_cfg = (load_config().get("agent") or {})
+    selected_model = agent_cfg.get("model") or "deepseek-chat"
+    available_models = [name for name, info in MODEL_REGISTRY.items() if info.get("api_key")]
+    checks["llm_model"] = selected_model
+    if MODEL_REGISTRY.get(selected_model, {}).get("api_key"):
+        checks["llm"] = "ok"
+        checks["llm_active_model"] = selected_model
+    elif available_models:
+        checks["llm"] = "fallback"
+        checks["llm_active_model"] = available_models[0]
+        checks["status"] = "degraded"
+    else:
+        checks["llm"] = "missing_key"
+        checks["llm_active_model"] = None
+        checks["status"] = "degraded"
 
     # 飞书 token 有效性
     if hasattr(_storage, "check_health"):

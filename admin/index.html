@@ -306,6 +306,7 @@
             <div>
               <label>模型选择 <span class="hint">选择后即时切换</span></label>
               <select id="a-model-select">
+                <option value="deepseek-chat">DeepSeek Chat（推荐，快速稳定）</option>
                 <option value="deepseek-v4-flash">DeepSeek V4 Flash</option>
                 <option value="hy3">腾讯混元3 (Hunyuan 3)</option>
               </select>
@@ -327,7 +328,7 @@
           <textarea id="a-persona" placeholder="例：语气亲切专业，多用「亲」…"></textarea>
           <div class="switch-row">
             <label class="switch"><input type="checkbox" id="a-search"><span class="slider"></span></label>
-            <label>启用联网搜索 <span class="hint">知识库无答案时，自动用 agent-reach Exa 搜索补充</span></label>
+            <label>启用联网搜索 <span class="hint">仅当用户明确要求联网/搜索时调用，普通客服问答不触发</span></label>
           </div>
           <div style="margin-top:20px"><button onclick="saveAgent()">保存 Agent 配置</button></div>
         </div>
@@ -725,8 +726,8 @@ function switchTab(t){
 
 async function loadConfig(){
   const c = await api('/config');
-  $('a-model-select').value = c.agent.model||'deepseek-v4-flash';
-  $('a-temp').value = c.agent.temperature ?? 0.7;
+  $('a-model-select').value = c.agent.model||'deepseek-chat';
+  $('a-temp').value = c.agent.temperature ?? 0.3;
   $('a-prompt').value = c.agent.system_prompt||'';
   $('a-persona').value = c.agent.extra_persona||'';
   $('a-search').checked = !!c.agent.web_search_enabled;

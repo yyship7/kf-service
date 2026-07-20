@@ -159,7 +159,6 @@ class WeComKfAdapter:
             for m in d.get("msg_list", []):
                 if m.get("origin") == 3 and m.get("msgtype") == "text":
                     msg_id = m["msgid"]
-                    cust_info = await self.get_customer_info(m["external_userid"])
                     out.append(StandardMessage(
                         msg_id=msg_id,
                         session_id=m["external_userid"],
@@ -168,8 +167,6 @@ class WeComKfAdapter:
                         msg_type=MsgType.TEXT,
                         content=m.get("text", {}).get("content", ""),
                         timestamp=int(m.get("send_time", time.time())) * 1000,
-                        customer_name=cust_info.get("nickname") if cust_info else None,
-                        customer_avatar=cust_info.get("avatar") if cust_info else None,
                     ))
             cursor = d.get("next_cursor", cursor)
             self._pending_cursor = cursor

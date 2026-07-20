@@ -22,8 +22,11 @@ class ReliableMessageService:
         self.storage = storage
         self.adapters = adapters
         self.db_path = db_path
-        self._worker: asyncio.Task | None = None
+        self._message_worker: asyncio.Task | None = None
+        self._callback_worker: asyncio.Task | None = None
         self._stopping = asyncio.Event()
+        self._inbox_wakeup = asyncio.Event()
+        self._callback_wakeup = asyncio.Event()
         self._llm_limit = asyncio.Semaphore(4)
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._callback_locks: dict[str, asyncio.Lock] = {}
@@ -85,6 +88,8 @@ class ReliableMessageService:
         adapter = self.adapters.get(adapter_name)
         if adapter and hasattr(adapter, "commit_cursor"):
             adapter.commit_cursor()
+        if inserted:
+            self._inbox_wakeup.set()
         return inserted
 
     def enqueue_callback(self, adapter_name: str, callback_token: str) -> int:
@@ -95,7 +100,9 @@ class ReliableMessageService:
                 "INSERT INTO callback_events(adapter_name, callback_token, available_at, created_at) VALUES (?, ?, ?, ?)",
                 (adapter_name, callback_token, now, now),
             )
-            return int(cur.lastrowid)
+            event_id = int(cur.lastrowid)
+        self._callback_wakeup.set()
+        return event_id
 
     def spawn(self, coro: Any, name: str) -> asyncio.Task:
         task = asyncio.create_task(coro, name=name)
@@ -113,32 +120,57 @@ class ReliableMessageService:
             logger.error("后台任务异常: task=%s err=%s", task.get_name(), exc, exc_info=exc)
 
     async def start(self) -> None:
-        if self._worker and not self._worker.done():
+        if self._message_worker and not self._message_worker.done():
             return
         self._stopping.clear()
-        self._worker = self.spawn(self._worker_loop(), "message-worker")
+        self._message_worker = self.spawn(self._message_worker_loop(), "message-worker")
+        self._callback_worker = self.spawn(self._callback_worker_loop(), "callback-worker")
 
     async def stop(self) -> None:
         self._stopping.set()
-        if self._worker:
-            self._worker.cancel()
-        tasks = list(self._managed_tasks)
-        for task in tasks:
+        workers = [task for task in (self._message_worker, self._callback_worker) if task]
+        for task in workers:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._managed_tasks.clear()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
 
-    async def _worker_loop(self) -> None:
+        post_tasks = list(self._managed_tasks)
+        if post_tasks:
+            _, pending = await asyncio.wait(post_tasks, timeout=5.0)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        self._managed_tasks.clear()
+        self._message_worker = None
+        self._callback_worker = None
+
+    @staticmethod
+    async def _wait_for_work(event: asyncio.Event, timeout: float = 0.5) -> None:
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _callback_worker_loop(self) -> None:
+        """独立拉取平台消息，不再阻塞已经入箱的用户消息回复。"""
         while not self._stopping.is_set():
+            self._callback_wakeup.clear()
             callbacks = self._claim_callbacks(limit=10)
             if callbacks:
                 await asyncio.gather(*(self._process_callback(row) for row in callbacks))
+            else:
+                await self._wait_for_work(self._callback_wakeup)
+
+    async def _message_worker_loop(self) -> None:
+        """独立消费消息；回调重试或重复回调不会延迟已入箱消息。"""
+        while not self._stopping.is_set():
+            self._inbox_wakeup.clear()
             rows = self._claim_ready(limit=20)
-            if not rows and not callbacks:
-                await asyncio.sleep(0.5)
-                continue
-            await asyncio.gather(*(self._process_row(row) for row in rows))
+            if rows:
+                await asyncio.gather(*(self._process_row(row) for row in rows))
+            else:
+                await self._wait_for_work(self._inbox_wakeup)
 
     def _claim_callbacks(self, limit: int) -> list[sqlite3.Row]:
         now = time.time()
@@ -153,13 +185,19 @@ class ReliableMessageService:
             return rows
 
     async def _process_callback(self, row: sqlite3.Row) -> None:
+        started = time.perf_counter()
         try:
             adapter_name = row["adapter_name"]
             lock = self._callback_locks.setdefault(adapter_name, asyncio.Lock())
             async with lock:
                 adapter = self.adapters[adapter_name]
                 messages = await adapter.fetch_new_messages(row["callback_token"])
-                self.enqueue(messages, adapter_name)
+                inserted = self.enqueue(messages, adapter_name)
+            total_ms = int((time.perf_counter() - started) * 1000)
+            logger.info(
+                "回调消息已入队: adapter=%s event_id=%s fetched=%d inserted=%d callback_ms=%d",
+                adapter_name, row["id"], len(messages), inserted, total_ms,
+            )
         except Exception as exc:
             attempts = int(row["attempts"]) + 1
             status = "failed" if attempts >= 8 else "pending"
@@ -193,7 +231,7 @@ class ReliableMessageService:
         lock = self._session_locks.setdefault(msg.session_id, asyncio.Lock())
         async with lock:
             try:
-                await self._process_message(msg, row["adapter_name"])
+                await self._process_message(msg, row["adapter_name"], float(row["created_at"]))
             except Exception as exc:
                 attempts = int(row["attempts"]) + 1
                 delay = min(300, 2 ** min(attempts, 8))
@@ -211,20 +249,24 @@ class ReliableMessageService:
                         (time.time(), msg.msg_id),
                     )
 
-    async def _process_message(self, msg: StandardMessage, adapter_name: str) -> None:
+    async def _process_message(self, msg: StandardMessage, adapter_name: str, queued_at: float) -> None:
+        started = time.perf_counter()
         adapter = self.adapters[adapter_name]
-        if hasattr(self.storage, "get_customer_profile"):
+        if hasattr(self.storage, "get_cached_customer_profile"):
             try:
-                profile = await self.storage.get_customer_profile(msg.user_id)
+                profile = self.storage.get_cached_customer_profile(msg.user_id)
                 if profile:
                     msg.customer_profile = profile
             except Exception as exc:
-                logger.warning("加载客户画像失败: user=%s err=%s", msg.user_id, exc)
+                logger.warning("读取客户画像缓存失败: user=%s err=%s", msg.user_id, exc)
 
+        llm_started = time.perf_counter()
         async with self._llm_limit:
             reply = await self.agent.handle(msg)
+        llm_ms = int((time.perf_counter() - llm_started) * 1000)
 
         result = None
+        send_started = time.perf_counter()
         for attempt in range(3):
             result = await self._rate_limited_send(adapter_name, adapter, reply)
             if result.ok:
@@ -234,8 +276,15 @@ class ReliableMessageService:
         if not result or not result.ok:
             raise RuntimeError(f"平台发送失败: {getattr(result, 'error', 'unknown')}")
 
-        await self._post_process(msg, reply, adapter)
-        logger.info("消息处理完成: msg_id=%s user=%s intent=%s", msg.msg_id, msg.user_id, reply.meta.intent)
+        send_ms = int((time.perf_counter() - send_started) * 1000)
+        total_ms = int((time.perf_counter() - started) * 1000)
+        queue_wait_ms = max(0, int((time.time() - queued_at) * 1000) - total_ms)
+        logger.info(
+            "用户回复已发送: msg_id=%s user=%s intent=%s queue_wait_ms=%d llm_ms=%d send_ms=%d total_ms=%d fallback=%s",
+            msg.msg_id, msg.user_id, reply.meta.intent, queue_wait_ms,
+            llm_ms, send_ms, total_ms, reply.meta.is_fallback,
+        )
+        self.spawn(self._post_process(msg, reply, adapter), f"post-process-{msg.msg_id}")
 
     async def _rate_limited_send(self, adapter_name: str, adapter: Any, reply: StandardReply):
         """按平台串行节流，默认限制为每秒最多20次发送。"""
@@ -250,10 +299,13 @@ class ReliableMessageService:
             return result
 
     async def _post_process(self, msg: StandardMessage, reply: StandardReply, adapter: Any) -> None:
+        await self._enrich_customer(msg, adapter)
         try:
             await self.storage.save_qa(msg, reply)
         except Exception as exc:
             logger.error("飞书写入失败: msg_id=%s err=%s", msg.msg_id, exc)
+        if hasattr(self.storage, "remember_customer_profile"):
+            self.storage.remember_customer_profile(msg.user_id, reply)
 
         from admin.config_store import load_config
         cfg = load_config()
@@ -289,6 +341,27 @@ class ReliableMessageService:
                 await adapter.send_text(msg.user_id, upgrade["upgrade_message"])
         except Exception as exc:
             logger.error("升级服务失败(不重发用户回复): msg_id=%s err=%s", msg.msg_id, exc)
+
+    @staticmethod
+    async def _enrich_customer(msg: StandardMessage, adapter: Any) -> None:
+        """回复发送后再补全客户资料，避免微信客户接口拖慢用户可见回复。"""
+        getter = getattr(adapter, "get_full_customer_info", None)
+        if getter is None:
+            getter = getattr(adapter, "get_customer_info", None)
+        if getter is None:
+            return
+        try:
+            info = await asyncio.wait_for(getter(msg.user_id), timeout=5.0)
+        except Exception as exc:
+            logger.warning("后台补全客户资料失败: user=%s err=%s", msg.user_id, exc)
+            return
+        if not info:
+            return
+        msg.customer_name = info.get("nickname") or info.get("name") or msg.customer_name
+        msg.customer_avatar = info.get("avatar") or msg.customer_avatar
+        msg.customer_gender = info.get("gender") or msg.customer_gender
+        msg.customer_remark = info.get("remark") or msg.customer_remark
+        msg.customer_tags = info.get("tags") or msg.customer_tags
 
     def stats(self) -> dict[str, int]:
         with self._connect() as conn:

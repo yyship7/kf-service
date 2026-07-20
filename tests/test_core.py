@@ -9,11 +9,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import json
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +26,7 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 from adapters.platform.wecom_crypto import WeComCrypto
 from adapters.storage.bitable_cs import _safe_intent, _safe_emotion
 from admin import kb_store
+from agent import impl as agent_impl
 from agent.impl import SelfHostedAgent
 from core.models import StandardMessage, Platform, MsgType
 
@@ -125,6 +128,74 @@ class TestRuleBased:
         agent = SelfHostedAgent()
         reply = agent._rule_based(self._make_msg("你好啊"))
         assert reply.meta.is_fallback is True
+
+
+class TestAgentRobustOutput:
+    """模型输出解析失败不能直接向用户发送系统错误。"""
+
+    def _make_msg(self) -> StandardMessage:
+        return StandardMessage(
+            msg_id="llm-1", session_id="s1", user_id="u1",
+            platform=Platform.MOCK, msg_type=MsgType.TEXT,
+            content="你好", timestamp=1700000000000,
+        )
+
+    def test_empty_model_output_is_rejected_for_fallback_chain(self):
+        with pytest.raises(ValueError, match="空内容"):
+            SelfHostedAgent._parse_model_json("")
+
+    def test_markdown_json_is_supported(self):
+        data = SelfHostedAgent._parse_model_json(
+            '```json\n{"reply":"您好","intent":"其他"}\n```'
+        )
+        assert data["reply"] == "您好"
+
+    def test_invalid_metadata_does_not_discard_reply(self):
+        reply = SelfHostedAgent._reply_from_data(self._make_msg(), {
+            "reply": "您好，有什么可以帮您？",
+            "intent": "模型自创意图",
+            "confidence": 5,
+            "emotion_risk": "未知风险",
+        })
+        assert reply.content == "您好，有什么可以帮您？"
+        assert reply.meta.intent == "其他"
+        assert reply.meta.confidence == 1.0
+        assert reply.meta.emotion_risk == "正常"
+
+    def test_web_search_only_for_explicit_realtime_queries(self):
+        assert SelfHostedAgent._should_web_search("你好，请介绍一下产品") is False
+        assert SelfHostedAgent._should_web_search("请联网搜索今天的天气") is True
+
+    def test_empty_primary_response_falls_back_to_next_model(self, monkeypatch):
+        calls = []
+
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                model = kwargs["model"]
+                calls.append(model)
+                content = "" if model == "deepseek-v4-flash" else '{"reply":"正常回复","intent":"其他"}'
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=content), finish_reason="stop"
+                )])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+        registry = {
+            "deepseek-v4-flash": {"api_key": "key", "base_url": "url", "fallback": "deepseek-chat"},
+            "deepseek-chat": {"api_key": "key", "base_url": "url", "fallback": "deepseek-v4-flash"},
+            "hy3": {"api_key": "", "base_url": "url", "fallback": "deepseek-chat"},
+        }
+        monkeypatch.setattr(agent_impl, "MODEL_REGISTRY", registry)
+        monkeypatch.setattr(agent_impl, "load_config", lambda: {
+            "agent": {"model": "deepseek-v4-flash", "temperature": 0.3, "web_search_enabled": False}
+        })
+        agent = SelfHostedAgent()
+        monkeypatch.setattr(agent, "_get_client", lambda *_: client)
+
+        reply = asyncio.run(agent._llm_based(self._make_msg()))
+
+        assert calls == ["deepseek-v4-flash", "deepseek-chat"]
+        assert reply.content == "正常回复"
+        assert "系统暂时无法处理" not in reply.content
 
 
 # ============ config_store 读写与合并 ============

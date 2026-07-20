@@ -91,7 +91,7 @@ async def get_config(x_admin_token: str | None = Header(None)):
 
 
 class AgentCfg(BaseModel):
-    model: Literal["deepseek-v4-flash", "hy3"] | None = None
+    model: Literal["deepseek-chat", "deepseek-v4-flash", "hy3"] | None = None
     temperature: float | None = Field(default=None, ge=0, le=2)
     system_prompt: str | None = Field(default=None, max_length=30000)
     extra_persona: str | None = Field(default=None, max_length=10000)

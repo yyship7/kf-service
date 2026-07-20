@@ -29,8 +29,8 @@ _lock = threading.Lock()
 
 _DEFAULTS: Dict[str, Any] = {
     "agent": {
-        "model": "deepseek-v4-flash",
-        "temperature": 0.7,
+        "model": "deepseek-chat",
+        "temperature": 0.3,
         "system_prompt": "",            # 管理页可编辑的完整 system prompt（为空则用 prompts/system.txt）
         "extra_persona": "",            # 追加到 system prompt 后的自定义人设（向后兼容）
         "web_search_enabled": False,    # 是否启用 agent-reach 联网搜索（知识库没有答案时搜索互联网）

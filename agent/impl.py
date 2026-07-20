@@ -13,10 +13,10 @@ LLM key 缺失时走规则桩(_rule_based)可离线跑通主干。
 
 健壮性：
     - AsyncOpenAI 客户端在 __init__ 中创建一次并复用（不每次 handle 重建）。
-    - LLM 调用设 timeout=30s，失败重试 1 次。
-    - JSON 解析 try-catch，失败走兜底回复。
+    - LLM 调用设 timeout=15s，失败或空响应自动切换备用模型。
+    - JSON 兼容代码围栏与前后说明；标签越界局部降级，不丢弃有效回复。
     - 维护最近 N 轮会话上下文，拼进 messages 提升多轮体验。
-    - agent-reach 搜索失败时静默降级，不影响主流程。
+    - 仅在用户明确要求联网时调用 agent-reach，搜索失败静默降级。
 """
 from __future__ import annotations
 
@@ -42,7 +42,25 @@ _KNOWLEDGE_DIR = Path(__file__).parent.parent / "knowledge"
 _MAX_HISTORY_TURNS = 6           # 最近 3 轮（user+assistant 各一条 = 6 条）
 _MAX_KNOWLEDGE_TOKENS = 6000     # 知识库 token 上限（粗估：1 中文字 ≈ 2 token）
 _MAX_SEARCH_RESULTS = 3          # Exa 搜索最多取 3 条结果拼入
-_SEARCH_TIMEOUT = 15             # agent-reach 搜索超时秒数
+_SEARCH_TIMEOUT = 8              # 联网搜索仅用于明确实时查询，超时快速降级
+_DEFAULT_MODEL = "deepseek-chat"
+_WEB_SEARCH_TRIGGERS = (
+    "联网", "上网", "搜索", "网上查", "查一下最新", "帮我查最新",
+    "查官网", "查新闻", "查天气",
+)
+
+_META_CHOICES = {
+    "intent": ({"咨询价格", "投诉", "售后", "物流", "其他"}, "其他"),
+    "emotion_risk": ({"正常", "不满", "需预警"}, "正常"),
+    "purchase_intent": ({"高", "中", "低", "无"}, None),
+    "personality": ({"急躁型", "温和型", "犹豫型", "理性型"}, None),
+    "communication_pref": ({"简洁", "详细", "友好", "专业"}, None),
+    "product_focus": ({"价格", "质量", "功能", "服务", "其他"}, None),
+    "price_sensitivity": ({"高", "中", "低"}, None),
+    "decision_stage": ({"认知", "考虑", "对比", "决策", "复购"}, None),
+    "service_pref": ({"自助", "人工", "混合"}, None),
+    "sentiment": ({"积极", "中性", "消极"}, None),
+}
 
 # ── 模型注册表 ──────────────────────────────────────────────
 # 每个模型绑定自己的 API Key 和 Base URL，Key 优先从环境变量读取。
@@ -52,13 +70,13 @@ MODEL_REGISTRY: Dict[str, dict] = {
         "api_key": os.getenv("LLM_API_KEY", os.getenv("DEEPSEEK_API_KEY", "")),
         "base_url": os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1"),
         "display_name": "DeepSeek V4 Flash",
-        "fallback": "hy3",
+        "fallback": "deepseek-chat",
     },
     "hy3": {
         "api_key": os.getenv("HUNYUAN_API_KEY", ""),
         "base_url": "https://tokenhub.tencentmaas.com/v1",
         "display_name": "腾讯混元3 (Hunyuan 3)",
-        "fallback": "deepseek-v4-flash",
+        "fallback": "deepseek-chat",
     },
     "gpt-4o-mini": {
         "api_key": os.getenv("OPENAI_API_KEY", ""),
@@ -76,7 +94,7 @@ MODEL_REGISTRY: Dict[str, dict] = {
         "api_key": os.getenv("LLM_API_KEY", os.getenv("DEEPSEEK_API_KEY", "")),
         "base_url": os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1"),
         "display_name": "DeepSeek Chat",
-        "fallback": "hy3",
+        "fallback": "deepseek-v4-flash",
     },
 }
 
@@ -95,7 +113,7 @@ class SelfHostedAgent:
         if self._client is None or self._last_api_key != api_key or self._last_base_url != base_url:
             from openai import AsyncOpenAI
             self._client = AsyncOpenAI(
-                api_key=api_key, base_url=base_url, timeout=30.0)
+                api_key=api_key, base_url=base_url, timeout=15.0)
             self._last_api_key = api_key
             self._last_base_url = base_url
             logger.info("LLM 客户端已（重新）创建: base_url=%s", base_url)
@@ -225,6 +243,76 @@ class SelfHostedAgent:
             logger.warning("Exa 搜索异常: %s", e)
             return None
 
+    @staticmethod
+    def _should_web_search(query: str) -> bool:
+        """只有用户明确要求联网或问题明显依赖实时信息时才进入慢速搜索路径。"""
+        text = query.strip().lower()
+        return any(trigger in text for trigger in _WEB_SEARCH_TRIGGERS)
+
+    @staticmethod
+    def _parse_model_json(raw: str | None) -> dict:
+        """兼容空响应、Markdown 代码围栏和 JSON 前后说明文字。"""
+        text = (raw or "").strip()
+        if not text:
+            raise ValueError("模型返回空内容")
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            start, end = text.find("{"), text.rfind("}")
+            if start < 0 or end <= start:
+                raise
+            data = json.loads(text[start:end + 1])
+        if not isinstance(data, dict):
+            raise ValueError("模型响应不是 JSON 对象")
+        return data
+
+    @staticmethod
+    def _reply_from_data(msg: StandardMessage, data: dict) -> StandardReply:
+        """回复正文严格必填；标签越界时局部降级，不能牵连用户可见回复。"""
+        reply_text = str(data.get("reply") or "").strip()
+        if not reply_text:
+            raise ValueError("JSON 中 reply 为空")
+
+        def choice(name: str):
+            allowed, default = _META_CHOICES[name]
+            value = data.get(name)
+            return value if value in allowed else default
+
+        try:
+            confidence = float(data.get("confidence"))
+            confidence = max(0.0, min(1.0, confidence))
+        except (TypeError, ValueError):
+            confidence = None
+
+        summary = data.get("summary")
+        return StandardReply(
+            session_id=msg.session_id,
+            content=reply_text[:4000],
+            need_human=data.get("need_human") is True,
+            meta=ReplyMeta(
+                intent=choice("intent"),
+                confidence=confidence,
+                is_fallback=data.get("is_fallback") is True,
+                summary=str(summary)[:1000] if summary else None,
+                emotion_risk=choice("emotion_risk"),
+                purchase_intent=choice("purchase_intent"),
+                personality=choice("personality"),
+                communication_pref=choice("communication_pref"),
+                product_focus=choice("product_focus"),
+                price_sensitivity=choice("price_sensitivity"),
+                decision_stage=choice("decision_stage"),
+                service_pref=choice("service_pref"),
+                sentiment=choice("sentiment"),
+            ),
+        )
+
     def _get_history(self, session_id: str) -> List[dict]:
         """获取指定会话的最近 N 轮历史消息（供多轮上下文）。"""
         dq = self._history.get(session_id)
@@ -272,17 +360,17 @@ class SelfHostedAgent:
         """真实 LLM：一次调用同时返回回复与全部标签(JSON)。
         model/temperature/prompt 每次动态读配置。
         模型降级：主模型失败 → 按 MODEL_REGISTRY fallback 链自动切换。
-        健壮性：每个模型 timeout=30s 不重试，失败直接切下一个模型。
-        搜索增强：启用 web_search 时，知识库无答案 → Exa 搜索 → 结果拼进上下文。"""
+        健壮性：每个模型 timeout=15s，不可用响应直接切换下一个模型。
+        搜索增强：启用 web_search 且用户明确要求联网时，才调用 Exa。"""
         cfg = load_config()
-        primary_model = (cfg.get("agent", {}) or {}).get("model") or "deepseek-v4-flash"
-        temperature = (cfg.get("agent", {}) or {}).get("temperature", 0.7)
+        primary_model = (cfg.get("agent", {}) or {}).get("model") or _DEFAULT_MODEL
+        temperature = (cfg.get("agent", {}) or {}).get("temperature", 0.3)
         web_search_enabled = (cfg.get("agent", {}) or {}).get("web_search_enabled", False)
 
         system_prompt = self._build_system_prompt(cfg, msg.content)
 
         # 如果启用了联网搜索，尝试搜索补充上下文
-        if web_search_enabled:
+        if web_search_enabled and self._should_web_search(msg.content):
             search_result = await self._web_search(msg.content)
             if search_result:
                 system_prompt += f"\n\n== 联网搜索结果（仅供参考）==\n{search_result}"
@@ -319,6 +407,9 @@ class SelfHostedAgent:
 
         # 构建降级链并逐个尝试
         model_chain = self._build_model_chain(primary_model)
+        for fallback_model in (_DEFAULT_MODEL, "deepseek-v4-flash", "hy3"):
+            if fallback_model not in model_chain:
+                model_chain.append(fallback_model)
         last_err = None
         for model in model_chain:
             model_info = MODEL_REGISTRY.get(model, {})
@@ -329,49 +420,47 @@ class SelfHostedAgent:
                 continue
 
             client = self._get_client(api_key, base_url)
+            started = asyncio.get_running_loop().time()
             try:
                 resp = await client.chat.completions.create(
                     model=model,
                     temperature=temperature,
                     messages=messages,
                     response_format={"type": "json_object"},
+                    max_tokens=800,
                 )
-                raw = resp.choices[0].message.content
                 try:
-                    data = json.loads(raw)
-                except json.JSONDecodeError:
-                    logger.warning("LLM(%s) 返回非法 JSON，走兜底。raw[:200]=%s", model, raw[:200])
-                    return self._fallback_reply(msg, "抱歉，系统暂时无法处理，请稍后重试。")
+                    choice_result = resp.choices[0]
+                    raw = choice_result.message.content
+                    data = self._parse_model_json(raw)
+                    reply = self._reply_from_data(msg, data)
+                except (ValueError, json.JSONDecodeError) as exc:
+                    last_err = exc
+                    logger.warning(
+                        "模型 %s 响应不可用，继续降级: finish=%s content_len=%d err=%s",
+                        model, getattr(resp.choices[0], "finish_reason", None),
+                        len(raw or ""), exc,
+                    )
+                    continue
 
-                reply_text = data.get("reply", "")
-                self._append_history(msg.session_id, msg.content, reply_text)
+                self._append_history(msg.session_id, msg.content, reply.content)
 
                 if model != primary_model:
                     logger.info("主模型 %s 失败，已降级到 %s", primary_model, model)
 
-                return StandardReply(
-                    session_id=msg.session_id, content=reply_text,
-                    need_human=data.get("need_human", False),
-                    meta=ReplyMeta(intent=data.get("intent"),
-                                   confidence=data.get("confidence"),
-                                   is_fallback=data.get("is_fallback", False),
-                                   summary=data.get("summary"),
-                                   emotion_risk=data.get("emotion_risk"),
-                                   purchase_intent=data.get("purchase_intent"),
-                                   personality=data.get("personality"),
-                                   communication_pref=data.get("communication_pref"),
-                                   product_focus=data.get("product_focus"),
-                                   price_sensitivity=data.get("price_sensitivity"),
-                                   decision_stage=data.get("decision_stage"),
-                                   service_pref=data.get("service_pref"),
-                                   sentiment=data.get("sentiment")))
+                latency_ms = int((asyncio.get_running_loop().time() - started) * 1000)
+                logger.info("LLM 调用成功: model=%s latency_ms=%d", model, latency_ms)
+                return reply
             except Exception as e:
                 last_err = e
                 logger.warning("模型 %s 调用失败: %s", model, e)
                 continue
 
         logger.error("所有模型均失败，走兜底: %s", last_err)
-        return self._fallback_reply(msg, "抱歉，系统暂时无法处理，请稍后重试或联系人工客服。")
+        reply = self._rule_based(msg)
+        reply.meta.is_fallback = True
+        reply.meta.summary = "LLM 不可用，已使用本地规则回复"
+        return reply
 
     @staticmethod
     def _fallback_reply(msg: StandardMessage, text: str) -> StandardReply:

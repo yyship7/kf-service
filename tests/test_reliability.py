@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -77,8 +78,35 @@ def test_persistent_idempotency_and_send_retry(tmp_path):
         row = service._claim_ready(1)[0]
         await service._process_row(row)
         assert adapter.calls == 3
+        await asyncio.gather(*service._managed_tasks)
         assert storage.saved == ["m1"]
         assert row_status(db_path, "m1")[0] == "done"
+    asyncio.run(run())
+
+
+def test_slow_post_processing_does_not_block_user_reply(tmp_path):
+    class SlowStorage(FakeStorage):
+        async def save_qa(self, msg, reply):
+            await asyncio.sleep(0.2)
+            await super().save_qa(msg, reply)
+
+    async def run():
+        db_path = tmp_path / "queue.db"
+        storage = SlowStorage()
+        service = ReliableMessageService(FakeAgent(), storage, {"official_kf": FakeAdapter()}, db_path)
+        service.enqueue([make_msg()], "official_kf")
+        row = service._claim_ready(1)[0]
+
+        started = time.perf_counter()
+        await service._process_row(row)
+        elapsed = time.perf_counter() - started
+
+        assert elapsed < 0.1
+        assert row_status(db_path, "m1")[0] == "done"
+        assert storage.saved == []
+        await asyncio.gather(*service._managed_tasks)
+        assert storage.saved == ["m1"]
+
     asyncio.run(run())
 
 

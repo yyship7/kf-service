@@ -172,8 +172,6 @@ class OfficialKfAdapter:
                 # 只处理客户发来的文本(origin=3=客户回复)
                 if m.get("origin") == 3 and m.get("msgtype") == "text":
                     msg_id = m["msgid"]
-                    # 查询客户详情（合并 kf + externalcontact），失败不阻塞主流程
-                    cust_info = await self.get_full_customer_info(m["external_userid"])
                     out.append(StandardMessage(
                         msg_id=msg_id,
                         session_id=m["external_userid"],  # 每个客户=一个会话
@@ -182,11 +180,6 @@ class OfficialKfAdapter:
                         msg_type=MsgType.TEXT,
                         content=m.get("text", {}).get("content", ""),
                         timestamp=int(m.get("send_time", time.time())) * 1000,
-                        customer_name=cust_info.get("nickname") if cust_info else None,
-                        customer_avatar=cust_info.get("avatar") if cust_info else None,
-                        customer_gender=cust_info.get("gender") if cust_info else None,
-                        customer_remark=cust_info.get("remark") if cust_info else None,
-                        customer_tags=cust_info.get("tags") if cust_info else None,
                     ))
             cursor = d.get("next_cursor", cursor)
             self._pending_cursor = cursor

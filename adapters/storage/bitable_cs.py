@@ -78,6 +78,8 @@ class BitableCSStorage:
         self._exp = 0.0
         # 复用 httpx.AsyncClient
         self._http: Optional[httpx.AsyncClient] = None
+        self._profile_cache: dict[str, tuple[float, dict]] = {}
+        self._profile_cache_ttl = 3600
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -160,6 +162,27 @@ class BitableCSStorage:
             if val:
                 fields[feishu_name] = val
         return await self._write_record(fields, context="save_qa")
+
+    def get_cached_customer_profile(self, user_id: str) -> dict | None:
+        """关键回复路径只读内存缓存，绝不访问飞书网络。"""
+        cached = self._profile_cache.get(user_id)
+        if not cached:
+            return None
+        cached_at, profile = cached
+        if time.time() - cached_at >= self._profile_cache_ttl:
+            self._profile_cache.pop(user_id, None)
+            return None
+        return dict(profile)
+
+    def remember_customer_profile(self, user_id: str, reply: StandardReply) -> None:
+        """用本轮模型标签更新画像缓存，供该客户后续消息即时复用。"""
+        profile = {}
+        for feishu_name, attr_name in _PROFILE_FIELDS:
+            value = getattr(reply.meta, attr_name, None)
+            if value:
+                profile[feishu_name] = value
+        if profile:
+            self._profile_cache[user_id] = (time.time(), profile)
 
     async def save_human_reply(self, user_id: str, content: str, nickname: str = "",
                                 avatar: str = "", gender: int = 0,
@@ -312,6 +335,9 @@ class BitableCSStorage:
     async def get_customer_profile(self, user_id: str) -> dict:
         """获取指定客户的最新画像快照（取最近一条记录的画像字段）。
         供 webhook 在处理新消息时注入到 StandardMessage.customer_profile。"""
+        cached = self.get_cached_customer_profile(user_id)
+        if cached:
+            return cached
         rows = await self.list_records(page_size=500, max_pages=3)
         for r in rows:
             if r.get("user_id") == user_id:
@@ -320,7 +346,10 @@ class BitableCSStorage:
                     val = r.get(feishu_name, "")
                     if val:
                         profile[feishu_name] = val
-                return profile if profile else None
+                if profile:
+                    self._profile_cache[user_id] = (time.time(), profile)
+                    return profile
+                return None
         return None
 
     async def check_health(self) -> bool:
