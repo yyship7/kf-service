@@ -44,6 +44,7 @@ _DEFAULTS: Dict[str, Any] = {
         "auto_transfer": True,         # need_human=true 时自动调用微信客服转人工API
         "notify_webhook": "",          # 企业微信群机器人 webhook URL，每条AI回复后推送对话摘要
         "auto_notify": True,           # 每条AI回复后自动通知人工（群机器人）
+        "overdue_minutes": 30,        # 交接工单超过该分钟数未关闭则标记超时
     },
     "upgrade": {
         "enabled": False,              # 是否启用升级服务（引导客户添加企业成员为联系人）

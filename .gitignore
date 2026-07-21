@@ -25,6 +25,7 @@ admin_config.json
 .wecom_kf_cursor
 .wecom_kf_cursor.lock
 .message_queue.db*
+knowledge/.extracted/
 .campaign_tasks
 .campaign_tasks.lock
 .campaign_scheduler.lock

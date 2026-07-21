@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>运营驾驶舱 · 智能客服</title>
+<link rel="icon" href="data:,">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
@@ -134,7 +135,7 @@
   .kpi-sub { font-size: 11px; color: var(--text-dim); margin-top: 4px; }
 
   /* ===== 系统状态 ===== */
-  .status-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
   .status-item { background: var(--bg-card); border-radius: 12px; border: 1px solid var(--border-glow);
                  padding: 16px; text-align: center; }
   .status-dot { width: 10px; height: 10px; border-radius: 50%; margin: 0 auto 8px; }
@@ -193,6 +194,44 @@
   .cust-reply-bar { padding: 12px 16px; background: rgba(15,20,35,.4); border-top: 1px solid rgba(99,179,237,.08); }
   .cust-reply-bar textarea { min-height: 50px; margin-bottom: 8px; }
   .cust-reply-bar .btns { display: flex; gap: 8px; }
+  .platform-tag { display:inline-flex; align-items:center; padding:2px 7px; border-radius:999px;
+                  font-size:11px; color:var(--accent); background:rgba(76,201,240,.10);
+                  border:1px solid rgba(76,201,240,.18); white-space:nowrap; }
+  .case-list { display:flex; flex-direction:column; gap:10px; }
+  .case-card { padding:14px 16px; border-radius:12px; border:1px solid var(--border-glow);
+               background:var(--bg-card); }
+  .case-card.overdue { border-color:rgba(248,113,113,.5); box-shadow:0 0 0 1px rgba(248,113,113,.08); }
+  .case-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+  .case-body { display:grid; grid-template-columns:minmax(180px,1fr) minmax(180px,1fr); gap:10px; }
+  .case-copy { padding:9px 11px; border-radius:8px; background:rgba(15,20,35,.45); font-size:13px; }
+  .case-actions { display:flex; gap:8px; justify-content:flex-end; align-items:center; margin-top:10px; flex-wrap:wrap; }
+  .operator-box { display:flex; align-items:center; gap:8px; color:var(--text-dim); font-size:12px; }
+  .operator-box input { width:120px; padding:6px 9px; }
+  @media (max-width:900px) {
+    .kpi-grid, .status-grid { grid-template-columns:repeat(2,1fr); }
+    .case-body { grid-template-columns:1fr; }
+    .main-layout { flex-direction:column; }
+    .sidebar { width:100%; display:flex; overflow-x:auto; }
+    .nav-item { white-space:nowrap; }
+  }
+  @media (max-width:600px) {
+    #app { padding:12px; }
+    .topbar { padding:14px; gap:12px; align-items:stretch; flex-direction:column; }
+    .topbar > div:first-child { min-width:0; }
+    .topbar h1 { white-space:nowrap; }
+    .topbar > div:last-child { width:100%; display:grid !important;
+      grid-template-columns:minmax(120px,1fr) auto auto; gap:8px !important; }
+    .operator-box { min-width:0; }
+    .operator-box span { display:none; }
+    .operator-box input { width:100%; min-width:0; }
+    .clock { white-space:nowrap; align-self:center; }
+    .sidebar { padding:8px; }
+    .nav-item { padding:10px 12px; }
+    .card { padding:16px; }
+    .kpi-grid { gap:10px; }
+    .kpi-card { padding:16px; }
+    .kpi-value { font-size:28px; }
+  }
   select option { background: var(--bg-deep); color: var(--text); }
 </style>
 </head>
@@ -200,10 +239,12 @@
 <div class="toast" id="toast"></div>
 
 <div id="login">
-  <h1>运营驾驶舱</h1>
-  <p class="sub">智能客服管理系统 · 请输入管理口令</p>
-  <input type="password" id="pwd" placeholder="口令" onkeydown="if(event.key==='Enter')doLogin()">
-  <div style="margin-top:16px"><button onclick="doLogin()" style="width:100%">登录</button></div>
+  <form onsubmit="event.preventDefault();doLogin()">
+    <h1>运营驾驶舱</h1>
+    <p class="sub">智能客服管理系统 · 请输入管理口令</p>
+    <input type="password" id="pwd" placeholder="口令" autocomplete="current-password">
+    <div style="margin-top:16px"><button type="submit" style="width:100%">登录</button></div>
+  </form>
 </div>
 
 <div id="app">
@@ -211,6 +252,7 @@
   <div class="topbar">
     <div><h1>运营驾驶舱</h1><p class="sub" id="kfid">智能客服管理系统</p></div>
     <div style="display:flex;align-items:center;gap:16px">
+      <div class="operator-box"><span>当前处理人</span><input id="operator-name" type="text" maxlength="100" placeholder="请输入姓名" onchange="saveOperatorName()"></div>
       <span class="clock" id="clock">--:--:--</span>
       <button class="ghost sm" onclick="logout()">退出</button>
     </div>
@@ -221,6 +263,7 @@
     <div class="sidebar">
       <div class="nav-item active" data-t="overview" onclick="switchTab('overview')"><span class="icon">📊</span> 运营概览</div>
       <div class="nav-item" data-t="customers" onclick="switchTab('customers')"><span class="icon">👥</span> 客户管理 <span class="nav-badge" id="unread-dot" style="display:none">0</span></div>
+      <div class="nav-item" data-t="cases" onclick="switchTab('cases')"><span class="icon">◉</span> 交接工单 <span class="nav-badge" id="case-dot" style="display:none">0</span></div>
       <div class="nav-item" data-t="records" onclick="switchTab('records')"><span class="icon">💬</span> 交互记录</div>
       <div class="nav-item" data-t="agent" onclick="switchTab('agent')"><span class="icon">⚙️</span> Agent配置</div>
       <div class="nav-item" data-t="kb" onclick="switchTab('kb')"><span class="icon">📚</span> 知识库</div>
@@ -238,25 +281,25 @@
           <div class="kpi-card">
             <div class="kpi-icon">💬</div>
             <div class="kpi-value" id="kpi-msgs">--</div>
-            <div class="kpi-label">今日消息量</div>
+            <div class="kpi-label">今日顾客提问</div>
             <div class="kpi-sub" id="kpi-msgs-sub">加载中…</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-icon">👥</div>
             <div class="kpi-value" id="kpi-customers">--</div>
-            <div class="kpi-label">活跃客户数</div>
+            <div class="kpi-label">今日活跃客户</div>
             <div class="kpi-sub" id="kpi-customers-sub">加载中…</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-icon">🤖</div>
+            <div class="kpi-icon">↗</div>
             <div class="kpi-value" id="kpi-ai-rate">--</div>
-            <div class="kpi-label">AI 解决率</div>
+            <div class="kpi-label">无需同事处理占比</div>
             <div class="kpi-sub" id="kpi-ai-sub">加载中…</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-icon">⚠️</div>
             <div class="kpi-value" id="kpi-attention">--</div>
-            <div class="kpi-label">需关注数</div>
+            <div class="kpi-label">未关闭工单</div>
             <div class="kpi-sub" id="kpi-attention-sub">加载中…</div>
           </div>
         </div>
@@ -284,6 +327,18 @@
             <button class="ghost sm" onclick="loadCustomers()">刷新</button>
           </div>
           <div id="cust-list">加载中…</div>
+        </div>
+      </div>
+
+      <!-- 交接工单 -->
+      <div class="panel" id="p-cases">
+        <div class="card">
+          <div class="row" style="margin-bottom:12px;align-items:center">
+            <h2 style="margin:0;flex:1">交接工单 <span class="hint" style="font-weight:400">按顾客诉求追踪接单、处理与关闭</span></h2>
+            <div style="flex:0;min-width:auto"><select id="case-filter" onchange="loadCases()"><option value="open">未关闭</option><option value="pending">待接单</option><option value="assigned">处理中</option><option value="resolved">已关闭</option><option value="all">全部</option></select></div>
+            <button class="ghost sm" onclick="loadCases()">刷新</button>
+          </div>
+          <div id="case-list" class="case-list">加载中…</div>
         </div>
       </div>
 
@@ -337,11 +392,11 @@
       <!-- 知识库 -->
       <div class="panel" id="p-kb">
         <div class="card">
-          <h2>知识库 <span class="hint" style="font-weight:400">文件存服务器 knowledge/ 目录，上传即生效</span></h2>
+          <h2>知识库 <span class="hint" style="font-weight:400">文件解析并建立索引后生效</span></h2>
           <div class="upload-zone" id="upload-zone" onclick="document.getElementById('file-input').click()">
-            <input type="file" id="file-input" multiple accept=".md,.txt,.pdf,.docx,.doc,.csv,.json,.xlsx,.html,.htm">
+            <input type="file" id="file-input" multiple accept=".md,.txt,.pdf,.docx,.csv,.json,.xlsx,.html,.htm">
             <p style="color:var(--text-dim)">📁 点击或拖拽文件到此处上传</p>
-            <p class="hint">支持 .md / .txt / .pdf / .docx / .csv / .json / .xlsx（最大 10MB）</p>
+            <p class="hint">支持 .md / .txt / .pdf / .docx / .csv / .json / .xlsx / .html（最大 10MB）</p>
           </div>
           <div id="kb-list" style="margin-top:16px"></div>
           <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:20px 0">
@@ -371,6 +426,8 @@
             <label>每条回复通知人工 <span class="hint">推送对话摘要到企业微信群</span></label></div>
           <label>企业微信群机器人 Webhook</label>
           <input type="text" id="h-webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx">
+          <label>工单超时提醒（分钟） <span class="hint">未关闭超过该时长标记为超时</span></label>
+          <input type="number" id="h-overdue" min="1" max="1440" value="30">
           <div style="margin-top:20px"><button onclick="saveHandoff()">保存转人工策略</button></div>
         </div>
       </div>
@@ -523,9 +580,41 @@
 let TOKEN = localStorage.getItem('kf_admin_token') || '';
 let DEFAULT_PROMPT = '';  // 保存默认 prompt 供恢复
 const $ = id => document.getElementById(id);
+function escapeHtml(value){
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+  })[ch]);
+}
+function formatTime(value){
+  if(!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN');
+}
+function getOperatorName(){
+  return ($('operator-name')?.value || '').trim() || '后台同事';
+}
+function saveOperatorName(){
+  const name = getOperatorName();
+  $('operator-name').value = name;
+  localStorage.setItem('kf_operator_name', name);
+}
+function initOperatorName(){
+  $('operator-name').value = localStorage.getItem('kf_operator_name') || '后台同事';
+}
 function toast(msg, ok=true){ const t=$('toast'); t.textContent=msg;
-  t.style.background = ok ? '#00b42a' : '#f53f3f'; t.style.display='block';
+  t.style.background = ok === 'warning' ? '#ff7d00' : ok ? '#00b42a' : '#f53f3f';
+  t.style.display='block';
   setTimeout(()=>t.style.display='none', 2200); }
+function showHumanReplyResult(result, successMessage){
+  const warnings = Array.isArray(result?.warnings)
+    ? result.warnings.filter(Boolean)
+    : [];
+  if(warnings.length){
+    toast(`${successMessage}；${warnings.join('、')}，请稍后确认`, 'warning');
+    return;
+  }
+  toast(successMessage);
+}
 
 async function api(path, opts={}){
   opts.headers = Object.assign({'Content-Type':'application/json','X-Admin-Token':TOKEN}, opts.headers||{});
@@ -557,49 +646,53 @@ function startClock(){
 let _overviewTimer = null;
 async function loadOverview(){
   try{
-    const [custRes, healthRes] = await Promise.all([
-      api('/customers').catch(()=>({customers:[]})),
+    const [overview, healthRes] = await Promise.all([
+      api('/overview'),
       fetch('/health').then(r=>r.json()).catch(()=>({})),
     ]);
-    const customers = custRes.customers || [];
-    const now = new Date(); const todayStart = new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime();
-    let todayMsgs = 0, attentionCount = 0, aiResolved = 0, totalHandled = 0;
-    customers.forEach(c=>{
-      (c.messages||[]).forEach(m=>{
-        if(m.time && m.time >= todayStart) todayMsgs++;
-        if(m.status === '待处理') attentionCount++;
-        totalHandled++;
-        if(!c.messages || c.messages.length===0 || m.status==='已处理') aiResolved++;
-      });
-    });
-    $('kpi-msgs').textContent = todayMsgs;
-    $('kpi-msgs-sub').textContent = `总消息 ${customers.reduce((s,c)=>s+(c.messages||[]).length,0)} 条`;
-    $('kpi-customers').textContent = customers.length;
-    $('kpi-customers-sub').textContent = `未读 ${_unreadSet.size} 人`;
-    const rate = totalHandled>0 ? Math.round(aiResolved/totalHandled*100) : 100;
-    $('kpi-ai-rate').textContent = rate + '%';
-    $('kpi-ai-sub').textContent = `AI处理 ${aiResolved}/${totalHandled}`;
-    $('kpi-attention').textContent = attentionCount;
-    $('kpi-attention-sub').textContent = attentionCount>0 ? '需人工跟进' : '全部已处理';
-    // 系统状态
+    const rate = overview.containment_rate;
+    const trackingSince = overview.tracking_started_at
+      ? `可信统计自 ${formatTime(overview.tracking_started_at)}`
+      : '可信统计从新版启用后开始';
+    $('kpi-msgs').textContent = overview.today_questions ?? 0;
+    $('kpi-msgs-sub').textContent = overview.avg_response_ms == null
+      ? trackingSince
+      : `平均回复 ${overview.avg_response_ms} 毫秒 · ${trackingSince}`;
+    $('kpi-customers').textContent = overview.today_active_customers ?? 0;
+    $('kpi-customers-sub').textContent = `当前未读 ${_unreadSet.size} 位客户`;
+    $('kpi-ai-rate').textContent = rate == null ? '—' : `${rate}%`;
+    $('kpi-ai-sub').textContent = `无需交接 ${overview.contained_count ?? 0} / 今日提问 ${overview.today_questions ?? 0}`;
+    $('kpi-attention').textContent = overview.open_cases ?? 0;
+    $('kpi-attention-sub').textContent = overview.overdue_cases > 0
+      ? `${overview.overdue_cases} 单已超 ${overview.overdue_minutes ?? 30} 分钟`
+      : `待接 ${overview.pending_cases ?? 0} · 处理中 ${overview.assigned_cases ?? 0}`;
+    updateCaseDot(overview.open_cases ?? 0, overview.overdue_cases ?? 0);
     renderStatus('overview-status', healthRes);
     renderStatus('status-grid', healthRes);
-    // 监控联动
     loadMonitorOverview();
-  }catch(e){ /* 静默 */ }
+  }catch(e){ console.error('overview load error', e); }
   if(_overviewTimer) clearInterval(_overviewTimer);
-  _overviewTimer = setInterval(loadOverview, 30000);  // 30秒刷新
+  _overviewTimer = setInterval(loadOverview, 30000);
 }
 
 function renderStatus(elId, h){
   const items = [
-    {name:'系统', ok:h.status==='ok', val:h.status||'...'},
+    {name:'系统', ok:h.status==='ok', val:h.status==='ok'?'正常':h.status==='degraded'?'部分异常':(h.status||'未知')},
     {name:'LLM', ok:h.llm==='ok', val:h.llm==='ok'?'正常':'异常'},
     {name:'飞书', ok:h.feishu==='ok', val:h.feishu==='ok'?'已连接':'异常'},
-    {name:'微信', ok:h.wechat==='ok', val:h.wechat==='ok'?'已连接':'异常'},
   ];
+  const channels = Object.entries(h.channels || {});
+  if(channels.length){
+    channels.forEach(([name, info])=>items.push({
+      name:info.label || name,
+      ok:info.status === 'ok',
+      val:info.status === 'ok' ? '已连接' : (info.error || '异常'),
+    }));
+  }else{
+    items.push({name:'微信渠道', ok:h.wechat==='ok', val:h.wechat==='ok'?'已连接':'异常'});
+  }
   $(elId).innerHTML = items.map(s=>
-    `<div class="status-item"><div class="status-dot ${s.ok?'ok':'err'}"></div><div class="status-name">${s.name}</div><div class="status-val">${s.val}</div></div>`
+    `<div class="status-item"><div class="status-dot ${s.ok?'ok':'err'}"></div><div class="status-name">${escapeHtml(s.name)}</div><div class="status-val">${escapeHtml(s.val)}</div></div>`
   ).join('');
 }
 
@@ -686,9 +779,9 @@ async function loadMonitorDetail(){
     } else {
       tl.innerHTML = alerts.map(a=>`<div class="alert-item">
         <div class="alert-time">${a.time}</div>
-        <div class="alert-level ${a.level}">${a.level}</div>
-        <div style="flex:1"><div class="alert-msg">${(a.message||'').replace(/</g,'&lt;')}</div>
-        ${a.detail?`<div class="alert-detail">${(a.detail||'').replace(/</g,'&lt;')}</div>`:''}</div>
+        <div class="alert-level ${escapeHtml(a.level)}">${escapeHtml(a.level)}</div>
+        <div style="flex:1"><div class="alert-msg">${escapeHtml(a.message||'')}</div>
+        ${a.detail?`<div class="alert-detail">${escapeHtml(a.detail)}</div>`:''}</div>
       </div>`).join('');
     }
     // 日志
@@ -707,6 +800,7 @@ async function loadMonitorLog(){
 
 async function showApp(){
   $('login').style.display='none'; $('app').style.display='block';
+  initOperatorName();
   try{ await loadConfig(); await loadKb(); startUnreadPolling(); startClock(); loadOverview(); }catch(e){ toast(e.message,false); }
 }
 
@@ -716,6 +810,7 @@ function switchTab(t){
   $('p-'+t).classList.add('active');
   if(t==='records') loadRecords();
   if(t==='customers') loadCustomers();
+  if(t==='cases') loadCases();
   if(t==='upgrade') loadConfig();
   if(t==='overview') loadOverview();
   if(t==='status') loadStatus();
@@ -739,6 +834,7 @@ async function loadConfig(){
   $('h-auto-transfer').checked = !!c.handoff.auto_transfer;
   $('h-auto-notify').checked = !!c.handoff.auto_notify;
   $('h-webhook').value = c.handoff.notify_webhook||'';
+  $('h-overdue').value = c.handoff.overdue_minutes||30;
   // 升级服务配置
   const u = c.upgrade || {};
   $('u-enabled').checked = !!u.enabled;
@@ -792,7 +888,8 @@ async function saveHandoff(){
     trigger_keywords:$('h-kws').value.split(',').map(s=>s.trim()).filter(Boolean),
     auto_transfer:$('h-auto-transfer').checked,
     auto_notify:$('h-auto-notify').checked,
-    notify_webhook:$('h-webhook').value })});
+    notify_webhook:$('h-webhook').value,
+    overdue_minutes:parseInt($('h-overdue').value)||30 })});
     toast('已保存，立即生效'); }catch(e){ toast(e.message,false); }
 }
 
@@ -827,22 +924,35 @@ async function manualUpgrade(){
 }
 
 // ===== 知识库 =====
+let _kbData = [];
 async function loadKb(){
   const d = await api('/knowledge');
   const box = $('kb-list');
-  if(!d.files.length){ box.innerHTML='<p class="hint">暂无知识文件</p>'; return; }
-  box.innerHTML = d.files.map(f=>{
+  _kbData = d.files || [];
+  if(!_kbData.length){ box.innerHTML='<p class="hint">暂无知识文件</p>'; return; }
+  box.innerHTML = _kbData.map((f, index)=>{
     const typeTag = f.type==='upload'
       ? '<span class="tag upload">上传文件</span>'
       : '<span class="tag ok">文本</span>';
+    const indexTag = f.indexed
+      ? `<span class="tag ok">已索引 · ${Number(f.extracted_chars||0).toLocaleString()} 字</span>`
+      : '<span class="tag risk">解析失败</span>';
+    const error = f.extraction_error
+      ? `<div class="meta" style="color:var(--red)">${escapeHtml(f.extraction_error)}</div>`
+      : '';
+    const editButton = f.editable
+      ? `<button class="ghost sm" onclick="editKb(${index})">编辑</button>`
+      : '';
     return `<div class="kb-item">
-    <div><b>${f.name}</b> ${typeTag} <span class="meta">(${f.size}字节)</span>
-      <div class="meta">${(f.preview||'').replace(/</g,'&lt;')}…</div></div>
-    <div><button class="ghost sm" onclick="editKb('${f.name}')">编辑</button>
-      <button class="danger sm" onclick="delKb('${f.name}')">删除</button></div>
+    <div><b>${escapeHtml(f.name)}</b> ${typeTag} ${indexTag} <span class="meta">(${Number(f.size||0).toLocaleString()} 字节)</span>
+      <div class="meta">${escapeHtml(f.preview||'')}${f.preview?'…':''}</div>${error}</div>
+    <div>${editButton}
+      <button class="danger sm" onclick="delKb(${index})">删除</button></div>
   </div>`}).join('');
 }
-async function editKb(name){
+async function editKb(index){
+  const name = _kbData[index]?.name;
+  if(!name) return;
   const d = await api('/knowledge/content?name='+encodeURIComponent(name));
   $('kb-name').value = d.name; $('kb-content').value = d.content;
   window.scrollTo(0,document.body.scrollHeight);
@@ -854,8 +964,9 @@ async function saveKb(){
     $('kb-name').value=''; $('kb-content').value=''; await loadKb();
     toast('已保存，AI 立即可用'); }catch(e){ toast(e.message,false); }
 }
-async function delKb(name){
-  if(!confirm('确定删除 '+name+' ?')) return;
+async function delKb(index){
+  const name = _kbData[index]?.name;
+  if(!name || !confirm('确定删除 '+name+' ?')) return;
   try{ await api('/knowledge/'+encodeURIComponent(name),{method:'DELETE'});
     await loadKb(); toast('已删除'); }catch(e){ toast(e.message,false); }
 }
@@ -879,7 +990,8 @@ uploadZone.addEventListener('drop', async (e)=>{
 
 async function uploadFiles(files){
   if(!files.length) return;
-  let ok=0, fail=0;
+  let ok=0;
+  const errors=[];
   for(const file of files){
     const formData = new FormData();
     formData.append('file', file);
@@ -889,17 +1001,123 @@ async function uploadFiles(files){
         headers:{'X-Admin-Token':TOKEN},
         body:formData
       });
-      if(r.ok){ ok++; } else { fail++; }
-    }catch(e){ fail++; }
+      const data = await r.json().catch(()=>({}));
+      if(r.ok){
+        ok++;
+      }else{
+        errors.push(`${file.name}：${data.detail||'解析失败'}`);
+      }
+    }catch(e){ errors.push(`${file.name}：${e.message||'上传失败'}`); }
   }
   await loadKb();
-  if(fail===0) toast(`已上传 ${ok} 个文件`);
-  else toast(`成功 ${ok} 个，失败 ${fail} 个`, false);
+  if(!errors.length) toast(`已解析并索引 ${ok} 个文件`);
+  else toast(`成功 ${ok} 个；${errors.slice(0,2).join('；')}`, false);
+}
+
+// ===== 交接工单 =====
+let _caseData = [];
+function updateCaseDot(openCount, overdueCount=0){
+  const dot = $('case-dot');
+  const count = Number(openCount)||0;
+  if(count > 0){
+    dot.textContent = overdueCount > 0 ? `${count}/${overdueCount}超时` : (count > 99 ? '99+' : count);
+    dot.style.display = '';
+  }else{
+    dot.style.display = 'none';
+  }
+}
+
+async function loadCases(){
+  const box = $('case-list');
+  box.innerHTML = '<p class="hint">加载中…</p>';
+  try{
+    const status = $('case-filter').value || 'open';
+    const [data, overview] = await Promise.all([
+      api('/handoff-cases?status='+encodeURIComponent(status)),
+      api('/overview'),
+    ]);
+    _caseData = data.cases || [];
+    updateCaseDot(overview.open_cases, overview.overdue_cases);
+    if(!_caseData.length){
+      box.innerHTML = '<p class="hint">当前筛选条件下暂无工单</p>';
+      return;
+    }
+    const statusText = {pending:'待接单', assigned:'处理中', resolved:'已关闭'};
+    box.innerHTML = _caseData.map((c,index)=>{
+      const statusClass = c.status==='resolved'?'ok':c.status==='assigned'?'upload':'warn';
+      const customer = c.customer_name || `用户${String(c.user_id||'').slice(-6)}`;
+      const actionButtons = c.status==='resolved' ? '' : `
+        ${c.status==='pending'?`<button class="ghost sm" onclick="claimCase(${index})">接单</button>`:''}
+        <button class="sm" onclick="replyCase(${index})">回复并关闭</button>
+        <button class="ghost sm" onclick="resolveCase(${index})">直接关闭</button>`;
+      return `<div class="case-card${c.overdue?' overdue':''}">
+        <div class="case-head">
+          <b>${escapeHtml(customer)}</b>
+          <span class="platform-tag">${escapeHtml(c.platform_label||c.adapter_name)}</span>
+          <span class="tag ${statusClass}">${statusText[c.status]||escapeHtml(c.status)}</span>
+          ${c.overdue?'<span class="tag risk">已超时</span>':''}
+          <span class="hint">创建于 ${formatTime(c.created_at)}</span>
+        </div>
+        <div class="case-body">
+          <div class="case-copy"><span class="hint">顾客诉求</span><br>${escapeHtml(c.question)}</div>
+          <div class="case-copy"><span class="hint">当前回复</span><br>${escapeHtml(c.ai_reply)}</div>
+        </div>
+        <div class="hint" style="margin-top:8px">意图：${escapeHtml(c.intent||'未识别')} · 情绪：${escapeHtml(c.emotion||'正常')} · 处理人：${escapeHtml(c.assignee||'尚未接单')}${c.resolution_note?` · 结果：${escapeHtml(c.resolution_note)}`:''}</div>
+        <div class="case-actions">${actionButtons}</div>
+      </div>`;
+    }).join('');
+  }catch(e){ box.innerHTML = `<p class="hint">加载失败：${escapeHtml(e.message)}</p>`; }
+}
+
+async function claimCase(index){
+  const item = _caseData[index];
+  if(!item) return;
+  try{
+    await api('/handoff-cases/'+encodeURIComponent(item.case_id)+'/claim',{
+      method:'POST', body:JSON.stringify({assignee:getOperatorName(),note:''})
+    });
+    toast('已接单');
+    await Promise.all([loadCases(), loadOverview()]);
+  }catch(e){ toast('接单失败：'+e.message,false); }
+}
+
+async function resolveCase(index){
+  const item = _caseData[index];
+  if(!item) return;
+  const note = prompt('请输入处理结果（可留空）','已完成处理');
+  if(note===null) return;
+  try{
+    await api('/handoff-cases/'+encodeURIComponent(item.case_id)+'/resolve',{
+      method:'POST', body:JSON.stringify({assignee:getOperatorName(),note})
+    });
+    toast('工单已关闭');
+    await Promise.all([loadCases(), loadOverview()]);
+  }catch(e){ toast('关闭失败：'+e.message,false); }
+}
+
+async function replyCase(index){
+  const item = _caseData[index];
+  if(!item) return;
+  const content = prompt(`回复 ${item.customer_name||'该客户'}：`,'');
+  if(!content?.trim()) return;
+  try{
+    const result = await api('/human-reply',{method:'POST',body:JSON.stringify({
+      customer_key:item.customer_key,
+      platform:item.adapter_name,
+      content:content.trim(),
+      assignee:getOperatorName(),
+      resolve_cases:true,
+    })});
+    showHumanReplyResult(result, '已回复客户并关闭关联工单');
+    await Promise.all([loadCases(), loadOverview()]);
+  }catch(e){ toast('发送失败：'+e.message,false); }
 }
 
 // ===== 客户管理 =====
 let _customerData = [];  // 缓存客户列表数据
-let _unreadSet = new Set();  // 未读客户ID集合
+let _unreadSet = new Set();  // 未读客户标识集合
+let _expandedCustomerKeys = new Set();  // 保留轮询重绘前的展开状态
+let _customerDrafts = new Map();  // 保留尚未发送的人工回复草稿
 
 async function loadCustomers(){
   $('cust-list').innerHTML='加载中…';
@@ -912,20 +1130,25 @@ async function loadCustomers(){
 }
 
 function renderCustomers(){
-  const esc = s => (s||'').replace(/</g,'&lt;');
+  const esc = escapeHtml;
   const tagE = e => e==='需预警'?'<span class="tag risk">需预警</span>'
     : e==='不满'?'<span class="tag warn">不满</span>':'<span class="tag ok">正常</span>';
   $('cust-list').innerHTML = '<div class="cust-grid">' + _customerData.map((c,i)=>{
-    const isUnread = _unreadSet.has(c.user_id);
+    const isUnread = _unreadSet.has(c.customer_key);
+    const isExpanded = _expandedCustomerKeys.has(c.customer_key);
+    const draft = _customerDrafts.get(c.customer_key) || '';
     const displayName = c.nickname || c.remark || ('用户' + (c.user_id||'').slice(-6));
-    const avatarHtml = c.avatar
-      ? `<img class="cust-avatar" src="${esc(c.avatar)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"><div class="cust-avatar placeholder" style="display:none">${esc(displayName.charAt(0)||'?')}</div>`
+    const avatarUrl = String(c.avatar||'').replace(/^http:\/\//i, 'https://');
+    const avatarHtml = avatarUrl
+      ? `<img class="cust-avatar" src="${esc(avatarUrl)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"><div class="cust-avatar placeholder" style="display:none">${esc(displayName.charAt(0)||'?')}</div>`
       : `<div class="cust-avatar placeholder">${esc(displayName.charAt(0)||'?')}</div>`;
     const genderText = c.gender==='男'?'♂':c.gender==='女'?'♀':'';
     const tagsHtml = c.tags ? `<span class="cust-tag">${esc(c.tags)}</span>` : '';
     const remarkHtml = c.remark ? `<span class="hint" style="font-size:11px;margin-left:4px">备注: ${esc(c.remark)}</span>` : '';
     const timeStr = c.last_time ? new Date(c.last_time).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '-';
-    // 画像标签
+    const caseTags = c.open_case_count > 0
+      ? `<span class="tag warn">${c.open_case_count} 个未关闭工单</span>${c.overdue_case_count?` <span class="tag risk">${c.overdue_case_count} 个超时</span>`:''}`
+      : '';
     const profileTags = [
       c['购买意愿'] ? `<span class="tag ${c['购买意愿']==='高'?'ok':c['购买意愿']==='低'?'warn':''}">意愿:${esc(c['购买意愿'])}</span>` : '',
       c['性格倾向'] ? `<span class="cust-tag">${esc(c['性格倾向'])}</span>` : '',
@@ -936,15 +1159,15 @@ function renderCustomers(){
       c['情感倾向'] ? `<span class="tag ${c['情感倾向']==='消极'?'risk':c['情感倾向']==='积极'?'ok':''}">${esc(c['情感倾向'])}</span>` : '',
     ].filter(Boolean).join(' ');
     const profileHtml = profileTags ? `<div class="cust-meta" style="margin-top:4px">${profileTags}</div>` : '';
-    return `<div class="cust-card${isUnread?' unread':''}" id="cust-${i}">
+    return `<div class="cust-card${isUnread?' unread':''}${isExpanded?' expanded':''}" id="cust-${i}">
       <div class="cust-header" onclick="expandCustomer(${i})">
         ${avatarHtml}
         <div class="cust-info">
           <div class="cust-name">
             ${isUnread ? '<span class="cust-badge"></span>' : ''}
-            ${esc(displayName)} ${genderText} ${tagsHtml} ${remarkHtml}
+            ${esc(displayName)} ${genderText} <span class="platform-tag">${esc(c.platform_label||c.adapter_name)}</span> ${tagsHtml} ${remarkHtml}
           </div>
-          <div class="cust-meta">${c.message_count} 条对话 · 最后活动 ${timeStr}</div>
+          <div class="cust-meta">${c.message_count} 条对话 · 最后活动 ${timeStr} ${caseTags}</div>
           ${profileHtml}
         </div>
         <span class="cust-arrow">▼</span>
@@ -952,10 +1175,10 @@ function renderCustomers(){
       <div class="cust-body">
         <div class="msg-list">${(c.messages||[]).map(m=>{
           const isHuman = m.question === '【人工回复】';
-          const qLabel = isHuman ? '<span class="tag upload">👥 人工回复</span> ' : '';
-          const timeStr = m.time ? new Date(m.time).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '-';
+          const qLabel = isHuman ? '<span class="tag upload">同事回复</span> ' : '';
+          const msgTime = m.time ? new Date(m.time).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '-';
           return `<div class="msg-item${isHuman?' human':''}">
-            <div class="msg-time">${timeStr}</div>
+            <div class="msg-time">${msgTime}</div>
             <div class="msg-q">${isHuman?'':esc(m.question)}</div>
             <div class="msg-a">${qLabel}${esc(m.reply||'')}</div>
             <div class="msg-tags">
@@ -966,9 +1189,10 @@ function renderCustomers(){
           </div>`;
         }).join('')}</div>
         <div class="cust-reply-bar">
-          <textarea id="cust-reply-${i}" placeholder="输入要发送给 ${esc(displayName)} 的消息…" rows="2"></textarea>
+          <textarea id="cust-reply-${i}" placeholder="输入要发送给 ${esc(displayName)} 的消息…" rows="2" oninput="saveCustomerDraft(${i})" onchange="saveCustomerDraft(${i})">${esc(draft)}</textarea>
           <div class="btns">
-            <button class="sm" onclick="sendCustReply(${i},'${esc(c.user_id)}')">发送给客户</button>
+            <button class="sm" onclick="sendCustReply(${i})">发送并关闭关联工单</button>
+            ${c.open_case_count?'<button class="ghost sm" onclick="switchTab(\'cases\')">查看工单</button>':''}
             <button class="ghost sm" onclick="expandCustomer(${i})">收起</button>
           </div>
         </div>
@@ -977,30 +1201,50 @@ function renderCustomers(){
   }).join('') + '</div>';
 }
 
+function saveCustomerDraft(i){
+  const customer = _customerData[i];
+  const textarea = $('cust-reply-'+i);
+  if(customer && textarea) _customerDrafts.set(customer.customer_key, textarea.value);
+}
+
 function expandCustomer(i){
   const card = $('cust-'+i);
+  const customer = _customerData[i];
+  if(!card || !customer) return;
+  const customerKey = customer.customer_key;
   const wasExpanded = card.classList.contains('expanded');
   card.classList.toggle('expanded');
-  // 展开时标记已读（消除红点）
+  if(wasExpanded) _expandedCustomerKeys.delete(customerKey);
+  else _expandedCustomerKeys.add(customerKey);
   if(!wasExpanded){
-    const uid = _customerData[i].user_id;
-    if(_unreadSet.has(uid)){
-      _unreadSet.delete(uid);
+    if(_unreadSet.has(customerKey)){
+      _unreadSet.delete(customerKey);
       card.classList.remove('unread');
-      api('/customers/'+encodeURIComponent(uid)+'/read',{method:'POST'});
+      api('/customers/'+encodeURIComponent(customerKey)+'/read',{method:'POST'}).catch(()=>{});
       updateUnreadDot();
     }
   }
 }
 
-async function sendCustReply(i, userId){
+async function sendCustReply(i){
+  const customer = _customerData[i];
   const content = $('cust-reply-'+i).value.trim();
-  if(!content){ toast('请输入回复内容',false); return; }
+  if(!customer || !content){ toast('请输入回复内容',false); return; }
   try{
-    await api('/human-reply',{method:'POST',body:JSON.stringify({user_id:userId,content})});
+    const result = await api('/human-reply',{method:'POST',body:JSON.stringify({
+      customer_key:customer.customer_key,
+      platform:customer.adapter_name,
+      content,
+      assignee:getOperatorName(),
+      resolve_cases:true,
+    })});
     $('cust-reply-'+i).value='';
-    toast('已发送给客户并记录到飞书');
-    loadCustomers();  // 刷新列表，人工回复立即可见
+    _customerDrafts.delete(customer.customer_key);
+    showHumanReplyResult(
+      result,
+      `已发送，关闭 ${result.resolved_cases||0} 个关联工单`
+    );
+    await Promise.all([loadCustomers(), loadOverview()]);
   }catch(e){ toast('发送失败：'+e.message,false); }
 }
 
@@ -1081,7 +1325,7 @@ async function previewCampaign(){
     if(d.total === 0){
       $('camp-cust-list').innerHTML = '<p class="hint">无匹配客户</p>';
     } else {
-      const esc = s => (s||'').replace(/</g,'&lt;');
+      const esc = escapeHtml;
       $('camp-cust-list').innerHTML = _campaignPreviewData.map(c=>{
         const name = c.nickname || c.remark || ('用户'+(c.user_id||'').slice(-6));
         const tags = [
@@ -1089,7 +1333,8 @@ async function previewCampaign(){
           c['决策阶段']?esc(c['决策阶段']):'',
           c['价格敏感度']?`价格:${esc(c['价格敏感度'])}`:'',
         ].filter(Boolean).join(' · ');
-        return `<div style="padding:4px 8px;border-bottom:1px solid rgba(99,179,237,.04);font-size:13px">
+        return `<div style="padding:4px 8px;border-bottom:1px solid rgba(99,179,237,.04);font-size:13px;display:flex;gap:8px;align-items:center">
+          <span class="platform-tag">${esc(c.platform_label||c.adapter_name)}</span>
           <b>${esc(name)}</b> <span class="hint" style="font-size:11px">${tags}</span>
         </div>`;
       }).join('');
@@ -1113,23 +1358,13 @@ async function sendCampaign(){
   const content = $('camp-content').value.trim();
   if(!content){ toast('请输入推广消息内容',false); return; }
 
-  // 获取目标客户
-  let userIds = [];
-  const strategy = $('camp-strategy').value;
-  if(strategy === 'all'){
-    // 需要先预览获取全部客户
-    if(_campaignPreviewData.length === 0){
-      toast('请先点击"预览筛选结果"',false); return;
-    }
-    userIds = _campaignPreviewData.map(c=>c.user_id);
-  } else {
-    if(_campaignPreviewData.length === 0){
-      toast('请先点击"预览筛选结果"确认目标客户',false); return;
-    }
-    userIds = _campaignPreviewData.map(c=>c.user_id);
+  // 获取带渠道命名空间的目标客户标识
+  if(_campaignPreviewData.length === 0){
+    toast('请先点击"预览筛选结果"确认目标客户',false); return;
   }
+  const userIds = _campaignPreviewData.map(c=>c.customer_key).filter(Boolean);
 
-  if(!userIds.length){ toast('没有目标客户',false); return; }
+  if(!userIds.length){ toast('目标客户缺少渠道标识，请重新预览',false); return; }
   if(userIds.length > 200){ toast('单次最多200人，请缩小筛选范围',false); return; }
 
   // 二次确认
@@ -1168,12 +1403,12 @@ async function sendCampaign(){
 
     // 明细列表
     if(d.results && d.results.length){
-      const esc = s => (s||'').replace(/</g,'&lt;');
-      html += '<div style="margin-top:12px;max-height:200px;overflow-y:auto"><table><thead><tr><th>客户</th><th>状态</th><th>原因</th></tr></thead><tbody>';
+      const esc = escapeHtml;
+      html += '<div style="margin-top:12px;max-height:200px;overflow-y:auto"><table><thead><tr><th>渠道</th><th>客户</th><th>状态</th><th>原因</th></tr></thead><tbody>';
       for(const r of d.results){
         const statusColor = r.status==='success'?'var(--green)':r.status==='skipped'?'var(--orange)':'var(--red)';
-        const statusText = r.status==='success'?'✅ 成功':r.status==='skipped'?'⏭️ 跳过':'❌ 失败';
-        html += `<tr><td>${esc(r.nickname||r.user_id)}</td><td style="color:${statusColor}">${statusText}</td><td class="hint">${esc(r.reason||'')}</td></tr>`;
+        const statusText = r.status==='success'?'成功':r.status==='skipped'?'跳过':'失败';
+        html += `<tr><td><span class="platform-tag">${esc(r.platform_label||r.platform)}</span></td><td>${esc(r.nickname||r.user_id)}</td><td style="color:${statusColor}">${statusText}</td><td class="hint">${esc(r.reason||'')}</td></tr>`;
       }
       html += '</tbody></table></div>';
     }
@@ -1191,11 +1426,14 @@ let _unreadTimer = null;
 async function pollUnread(){
   try{
     const d = await api('/unread-count');
-    _unreadSet = new Set(d.unread_customers || []);
+    const nextUnread = new Set(d.unread_customers || []);
+    const changed = nextUnread.size !== _unreadSet.size
+      || [...nextUnread].some(key => !_unreadSet.has(key));
+    _unreadSet = nextUnread;
     updateUnreadDot();
-    // 如果当前在客户tab，更新红点状态
+    // 未读集合变化时才更新卡片，展开状态和回复草稿由 renderCustomers 保留
     const activePanel = document.querySelector('.panel.active');
-    if(activePanel && activePanel.id === 'p-customers'){
+    if(changed && activePanel && activePanel.id === 'p-customers'){
       renderCustomers();
     }
   }catch(e){ /* 静默失败 */ }
@@ -1219,28 +1457,27 @@ function startUnreadPolling(){
 }
 
 // ===== 交互记录 =====
+let _recordData = [];
 async function loadRecords(){
   $('rec-table').innerHTML='加载中…';
   try{
     const d = await api('/records');
-    if(!d.records.length){ $('rec-table').innerHTML='<p class="hint">暂无记录</p>'; return; }
+    _recordData = d.records || [];
+    if(!_recordData.length){ $('rec-table').innerHTML='<p class="hint">暂无记录</p>'; return; }
     const tagE = e => e==='需预警'?'<span class="tag risk">需预警</span>'
       : e==='不满'?'<span class="tag warn">不满</span>':'<span class="tag ok">正常</span>';
     const tagS = s => s==='待处理'?'<span class="tag warn">待处理</span>'
       :'<span class="tag ok">已处理</span>';
-    const esc = s => (s||'').replace(/</g,'&lt;');
+    const esc = escapeHtml;
     const isHuman = q => q === '【人工回复】';
-    $('rec-table').innerHTML = `<table><colgroup><col style="width:11%"><col style="width:9%"><col style="width:22%"><col style="width:22%"><col style="width:7%"><col style="width:7%"><col style="width:10%"><col style="width:6%"><col style="width:6%"></colgroup><thead><tr>
-      <th>时间</th><th>用户</th><th>用户问题</th><th>回复内容</th>
+    $('rec-table').innerHTML = `<table><colgroup><col style="width:10%"><col style="width:11%"><col style="width:20%"><col style="width:20%"><col style="width:7%"><col style="width:7%"><col style="width:10%"><col style="width:7%"><col style="width:8%"></colgroup><thead><tr>
+      <th>时间</th><th>客户与渠道</th><th>顾客问题</th><th>回复内容</th>
       <th>意图</th><th>情绪</th><th>画像</th><th>状态</th><th>操作</th></tr></thead><tbody>`+
-      d.records.map((r,i)=>{
+      _recordData.map((r,i)=>{
         const human = isHuman(r.question);
-        const replyLabel = human ? '<span class="tag upload">人工回复</span> ' : '';
+        const replyLabel = human ? '<span class="tag upload">同事回复</span> ' : '';
         const rowStyle = human ? ' style="background:rgba(76,201,240,.08)"' : '';
-        const displayName = r.customer_name ? esc(r.customer_name) : esc((r.user_id||'').slice(0,10));
-        const userCell = r.customer_name
-          ? `<b>${esc(r.customer_name)}</b><br><span class="hint" style="font-size:11px">${esc((r.user_id||'').slice(0,16))}</span>`
-          : esc((r.user_id||'').slice(0,10));
+        const userCell = `${r.customer_name?`<b>${esc(r.customer_name)}</b><br>`:''}<span class="platform-tag">${esc(r.platform_label||r.adapter_name)}</span><br><span class="hint" style="font-size:11px">${esc((r.user_id||'').slice(0,16))}</span>`;
         const profileCell = [
           r['购买意愿']?`<span class="tag ${r['购买意愿']==='高'?'ok':r['购买意愿']==='低'?'warn':''}">${esc(r['购买意愿'])}</span>`:'',
           r['性格倾向']?`<span class="cust-tag">${esc(r['性格倾向'])}</span>`:'',
@@ -1248,12 +1485,12 @@ async function loadRecords(){
           r['决策阶段']?`<span class="cust-tag">${esc(r['决策阶段'])}</span>`:'',
         ].filter(Boolean).join(' ');
         return `<tr${rowStyle}>
-        <td>${r.time?new Date(r.time).toLocaleString('zh-CN'):'-'}</td>
-        <td title="${esc(r.user_id)}">${userCell}</td>
-        <td>${human?'<span style="color:var(--accent);font-weight:500">👥 '+esc(r.question)+'</span>':esc(r.question)}</td>
+        <td>${formatTime(r.time)}</td>
+        <td title="${esc(r.customer_key)}">${userCell}</td>
+        <td>${human?'<span style="color:var(--accent);font-weight:500">'+esc(r.question)+'</span>':esc(r.question)}</td>
         <td>${replyLabel}${esc((r.reply||'').slice(0,60))}${(r.reply||'').length>60?'…':''}</td>
-        <td>${r.intent||'-'}</td><td>${tagE(r.emotion)}</td><td>${profileCell||'-'}</td><td>${tagS(r.status)}</td>
-        <td><button class="sm" onclick="toggleReply(${i},'${esc(r.user_id)}')">人工回复</button></td>
+        <td>${esc(r.intent||'-')}</td><td>${tagE(r.emotion)}</td><td>${profileCell||'-'}</td><td>${tagS(r.status)}</td>
+        <td><button class="sm" onclick="toggleReply(${i})">回复</button></td>
       </tr>
       <tr id="reply-row-${i}" style="display:none">
         <td colspan="9" style="background:rgba(30,38,60,.5);padding:12px">
@@ -1272,12 +1509,12 @@ async function loadRecords(){
   }catch(e){ $('rec-table').innerHTML='<p class="hint">加载失败：'+e.message+'</p>'; }
 }
 
-let _replyUserId = {};
-function toggleReply(idx, userId){
+let _replyTarget = {};
+function toggleReply(idx){
   const row = $('reply-row-'+idx);
   if(row.style.display==='none'){
     row.style.display='';
-    _replyUserId[idx] = userId;
+    _replyTarget[idx] = _recordData[idx];
     setTimeout(()=>$('reply-input-'+idx).focus(), 50);
   } else {
     row.style.display='none';
@@ -1285,16 +1522,25 @@ function toggleReply(idx, userId){
 }
 
 async function sendHumanReply(idx){
-  const userId = _replyUserId[idx];
+  const target = _replyTarget[idx];
   const content = $('reply-input-'+idx).value.trim();
-  if(!userId){ toast('无法获取客户ID',false); return; }
+  if(!target?.customer_key){ toast('无法获取客户渠道标识',false); return; }
   if(!content){ toast('请输入回复内容',false); return; }
   try{
-    await api('/human-reply',{method:'POST',body:JSON.stringify({user_id:userId,content})});
+    const result = await api('/human-reply',{method:'POST',body:JSON.stringify({
+      customer_key:target.customer_key,
+      platform:target.adapter_name,
+      content,
+      assignee:getOperatorName(),
+      resolve_cases:true,
+    })});
     $('reply-input-'+idx).value='';
     $('reply-row-'+idx).style.display='none';
-    toast('已发送给客户并记录到飞书');
-    loadRecords();  // 刷新列表，人工回复行立即可见
+    showHumanReplyResult(
+      result,
+      `已通过${target.platform_label||'原渠道'}发送，关闭 ${result.resolved_cases||0} 个工单`
+    );
+    await Promise.all([loadRecords(), loadOverview()]);
   }catch(e){ toast('发送失败：'+e.message,false); }
 }
 
@@ -1310,7 +1556,7 @@ async function loadCampaignTasks(){
 
 function renderCampaignTasks(tasks){
   if(!tasks.length){ $('camp-task-list').innerHTML='<p class="hint">暂无定时任务，点击"新建任务"创建</p>'; return; }
-  const esc = s => (s||'').replace(/</g,'&lt;');
+  const esc = escapeHtml;
   $('camp-task-list').innerHTML = tasks.map(t=>{
     const statusBadge = t.enabled
       ? '<span class="tag ok">启用</span>'

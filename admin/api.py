@@ -29,10 +29,14 @@ from pydantic import BaseModel, Field
 from admin.config_store import load_config, update_section, save_config, is_default_password
 from admin import kb_store
 from core.logger import get_logger
+from core.operations_store import (
+    OperationsStore, PLATFORM_LABELS, make_customer_key, split_customer_key,
+)
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/admin/api")
+_operations = OperationsStore()
 
 # token 持久化文件（进程重启后仍有效）
 _TOKEN_FILE = Path(__file__).parent.parent / ".admin_tokens"
@@ -116,62 +120,130 @@ class HandoffCfg(BaseModel):
     auto_transfer: bool | None = None
     notify_webhook: str | None = None
     auto_notify: bool | None = None
+    overdue_minutes: int | None = Field(default=None, ge=1, le=1440)
 
 
 class HumanReplyReq(BaseModel):
-    user_id: str = Field(min_length=1, max_length=256)
+    user_id: str = Field(default="", max_length=256)
+    customer_key: str = Field(default="", max_length=512)
+    platform: str = Field(default="official_kf", max_length=64)
     content: str = Field(min_length=1, max_length=2000)
+    assignee: str = Field(default="后台同事", min_length=1, max_length=100)
+    resolve_cases: bool = True
+
+
+def _resolve_customer_target(
+    customer_key: str = "", user_id: str = "", platform: str = "official_kf"
+) -> tuple[str, str, str]:
+    """解析实际渠道与平台用户ID，并返回规范 customer_key。"""
+    if customer_key:
+        adapter_name, raw_user_id = split_customer_key(customer_key, platform)
+    else:
+        adapter_name, raw_user_id = platform or "official_kf", user_id
+    if not raw_user_id:
+        raise HTTPException(status_code=400, detail="缺少客户标识")
+    return adapter_name, raw_user_id, make_customer_key(adapter_name, raw_user_id)
+
+
+def _handoff_overdue_minutes() -> int:
+    """返回统一工单超时阈值，异常配置回退为 30 分钟。"""
+    handoff = load_config().get("handoff", {}) or {}
+    try:
+        return max(1, min(1440, int(handoff.get("overdue_minutes", 30) or 30)))
+    except (TypeError, ValueError):
+        return 30
 
 
 @router.post("/human-reply")
 async def human_reply(req: HumanReplyReq, x_admin_token: str | None = Header(None)):
-    """人工通过管理后台直接向客户发送消息（干预用）。
-    调用微信客服 send_msg 接口发送，同时写入飞书多维表格留痕。"""
+    """按客户来源渠道发送同事回复，并关闭该客户未完成的交接工单。"""
     _check(x_admin_token)
     from app_factory import build_app_context
     ctx = build_app_context()
-    adapter = ctx["adapter"]
+    adapter_name, user_id, customer_key = _resolve_customer_target(
+        req.customer_key, req.user_id, req.platform
+    )
+    adapter = ctx.get("adapters", {}).get(adapter_name)
     storage = ctx["storage"]
+    if adapter is None:
+        raise HTTPException(status_code=400, detail=f"客户来源渠道未启用：{adapter_name}")
     if not hasattr(adapter, "send_text"):
-        raise HTTPException(status_code=500, detail="当前平台不支持人工直发消息")
-    ok = await adapter.send_text(req.user_id, req.content)
+        raise HTTPException(status_code=500, detail="该渠道不支持后台直发消息")
+    ok = await adapter.send_text(user_id, req.content)
     if not ok:
-        raise HTTPException(status_code=500, detail="发送失败，请检查微信客服API")
-    # 查询客户完整信息用于飞书记录
+        raise HTTPException(status_code=502, detail="发送失败，请检查对应客服渠道与会话窗口")
+    post_send_warnings: list[str] = []
+
     nickname = ""
     avatar = ""
     gender = 0
     remark = ""
-    tags = []
-    if hasattr(adapter, "get_full_customer_info"):
+    tags: list = []
+    getter = getattr(adapter, "get_full_customer_info", None) or getattr(
+        adapter, "get_customer_info", None
+    )
+    if getter:
         try:
-            info = await adapter.get_full_customer_info(req.user_id)
-            nickname = info.get("nickname", "")
+            info = await getter(user_id) or {}
+            nickname = info.get("nickname") or info.get("name") or ""
             avatar = info.get("avatar", "")
             gender = info.get("gender", 0)
             remark = info.get("remark", "")
             tags = info.get("tags", [])
-        except Exception:
-            pass
-    elif hasattr(adapter, "get_customer_info"):
-        try:
-            info = await adapter.get_customer_info(req.user_id)
-            nickname = info.get("nickname", "")
-            avatar = info.get("avatar", "")
-            gender = info.get("gender", 0)
-        except Exception:
-            pass
-    # 写入飞书多维表格，留痕便于后续跟进复盘
+        except Exception as exc:
+            logger.warning("人工回复后补全客户信息失败: customer=%s err=%s", customer_key, exc)
+
     feishu_ok = False
     if hasattr(storage, "save_human_reply"):
         try:
             feishu_ok = await storage.save_human_reply(
-                req.user_id, req.content, nickname, avatar, gender, remark, tags)
-        except Exception as e:
-            logger.warning("人工回复写入飞书失败: %s", e)
-    logger.info("人工干预回复: user=%s feishu=%s content=%s",
-                req.user_id, feishu_ok, req.content[:30])
-    return {"ok": True, "feishu_saved": feishu_ok}
+                user_id, req.content, nickname, avatar, gender, remark, tags,
+                adapter_name=adapter_name, assignee=req.assignee,
+            )
+        except Exception as exc:
+            post_send_warnings.append("飞书回复留痕未同步")
+            logger.warning("人工回复写入飞书失败: customer=%s err=%s", customer_key, exc)
+        else:
+            if not feishu_ok:
+                post_send_warnings.append("飞书回复留痕未同步")
+    else:
+        post_send_warnings.append("飞书回复留痕未同步")
+
+    resolved_cases = 0
+    resolved_records = 0
+    if req.resolve_cases:
+        try:
+            resolved_cases = _operations.resolve_customer_cases(
+                customer_key, req.assignee, "已通过后台回复客户"
+            )
+        except Exception as exc:
+            post_send_warnings.append("本地工单状态未同步")
+            logger.error(
+                "人工回复已发送，但本地工单关闭失败: customer=%s err=%s",
+                customer_key,
+                exc,
+            )
+        if hasattr(storage, "resolve_pending_records"):
+            try:
+                resolved_records = await storage.resolve_pending_records(
+                    customer_key, req.assignee, "已通过后台回复客户"
+                )
+            except Exception as exc:
+                post_send_warnings.append("飞书待处理状态未同步")
+                logger.warning("飞书待处理记录关闭失败: customer=%s err=%s", customer_key, exc)
+    logger.info(
+        "人工干预回复: customer=%s assignee=%s cases=%d feishu=%s",
+        customer_key, req.assignee, resolved_cases, feishu_ok,
+    )
+    return {
+        "ok": True,
+        "platform": adapter_name,
+        "customer_key": customer_key,
+        "feishu_saved": feishu_ok,
+        "resolved_cases": resolved_cases,
+        "resolved_records": resolved_records,
+        "warnings": post_send_warnings,
+    }
 
 
 @router.put("/handoff")
@@ -315,8 +387,14 @@ async def upload_kb(file: UploadFile = File(...), x_admin_token: str | None = He
     # 限制 10MB
     if len(data) > 10 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="文件不能超过 10MB")
-    result = kb_store.save_upload(file.filename or "upload.md", data)
-    logger.info("知识库文件已上传: %s (%d bytes)", result["name"], result["size"])
+    try:
+        result = kb_store.save_upload(file.filename or "upload.md", data)
+    except kb_store.KnowledgeExtractionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    logger.info(
+        "知识库文件已解析并建立索引: %s (%d bytes, %d chars)",
+        result["name"], result["size"], result.get("extracted_chars", 0),
+    )
     return result
 
 
@@ -331,13 +409,96 @@ async def get_records(x_admin_token: str | None = Header(None)):
 
 @router.get("/customers")
 async def get_customers(x_admin_token: str | None = Header(None)):
-    """客户卡片列表：按客户分组，每个客户含消息历史。
-    用于管理后台"客户"tab 的卡片展示。"""
+    """按渠道客户标识分组返回客户卡片，并附带未关闭工单。"""
     _check(x_admin_token)
     from app_factory import build_app_context
     store = build_app_context()["storage"]
     customers = await store.list_customers(page_size=500, max_pages=5)
+    overdue_minutes = _handoff_overdue_minutes()
+    open_cases = _operations.open_cases_by_customer(overdue_minutes)
+    for customer in customers:
+        cases = open_cases.get(customer.get("customer_key", ""), [])
+        customer["open_cases"] = cases
+        customer["open_case_count"] = len(cases)
+        customer["overdue_case_count"] = sum(1 for case in cases if case.get("overdue"))
     return {"customers": customers}
+
+
+@router.get("/overview")
+async def get_overview(x_admin_token: str | None = Header(None)):
+    """返回严格基于顾客提问和交接工单计算的运营指标。"""
+    _check(x_admin_token)
+    return _operations.overview_metrics(_handoff_overdue_minutes())
+
+
+@router.get("/handoff-cases")
+async def list_handoff_cases(
+    status: str = "open", x_admin_token: str | None = Header(None)
+):
+    _check(x_admin_token)
+    if status not in {"open", "all", "pending", "assigned", "resolved"}:
+        raise HTTPException(status_code=400, detail="不支持的工单状态")
+    cases = _operations.list_cases(
+        status, overdue_minutes=_handoff_overdue_minutes()
+    )
+    return {"cases": cases, "total": len(cases)}
+
+
+class CaseActionReq(BaseModel):
+    assignee: str = Field(default="后台同事", min_length=1, max_length=100)
+    note: str = Field(default="", max_length=2000)
+
+
+@router.post("/handoff-cases/{case_id}/claim")
+async def claim_handoff_case(
+    case_id: str, req: CaseActionReq, x_admin_token: str | None = Header(None)
+):
+    _check(x_admin_token)
+    case = _operations.claim_case(
+        case_id, req.assignee, overdue_minutes=_handoff_overdue_minutes()
+    )
+    if not case:
+        raise HTTPException(status_code=404, detail="工单不存在或已关闭")
+    from app_factory import build_app_context
+    store = build_app_context()["storage"]
+    updated_records = 0
+    if hasattr(store, "claim_pending_records"):
+        try:
+            updated_records = await store.claim_pending_records(
+                case["customer_key"], req.assignee, case.get("msg_id", "")
+            )
+        except Exception as exc:
+            logger.warning("工单接单后同步飞书失败: case=%s err=%s", case_id, exc)
+    return {"ok": True, "case": case, "updated_records": updated_records}
+
+
+@router.post("/handoff-cases/{case_id}/resolve")
+async def resolve_handoff_case(
+    case_id: str, req: CaseActionReq, x_admin_token: str | None = Header(None)
+):
+    _check(x_admin_token)
+    current = _operations.get_case(case_id, _handoff_overdue_minutes())
+    if not current:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    if current.get("status") == "resolved":
+        raise HTTPException(status_code=409, detail="工单已关闭")
+    case = _operations.resolve_case(
+        case_id, req.assignee, req.note,
+        overdue_minutes=_handoff_overdue_minutes(),
+    )
+    if not case:
+        raise HTTPException(status_code=409, detail="工单状态已变化，请刷新后重试")
+    from app_factory import build_app_context
+    store = build_app_context()["storage"]
+    updated_records = 0
+    if hasattr(store, "resolve_pending_records"):
+        try:
+            updated_records = await store.resolve_pending_records(
+                current["customer_key"], req.assignee, req.note or "后台同事已完成处理"
+            )
+        except Exception as exc:
+            logger.warning("工单关闭后同步飞书失败: case=%s err=%s", case_id, exc)
+    return {"ok": True, "case": case, "updated_records": updated_records}
 
 
 # ============================================================
@@ -494,7 +655,7 @@ async def get_campaign_job(job_id: str, x_admin_token: str | None = Header(None)
     return job
 
 async def _campaign_send_impl(req: CampaignSendReq) -> dict:
-    """实际执行批量发送；HTTP请求不直接等待此函数。"""
+    """逐个解析渠道客户标识并通过对应适配器发送。"""
     if not req.content.strip():
         raise HTTPException(status_code=400, detail="消息内容不能为空")
     if not req.user_ids:
@@ -504,79 +665,116 @@ async def _campaign_send_impl(req: CampaignSendReq) -> dict:
 
     from app_factory import build_app_context
     ctx = build_app_context()
-    adapter = ctx["adapter"]
+    adapters = ctx.get("adapters", {})
     storage = ctx["storage"]
 
-    if not hasattr(adapter, "send_text"):
-        raise HTTPException(status_code=500, detail="当前平台不支持主动发送消息")
-
-    # 24小时内已发过的客户去重（基于飞书表中的营销推广记录）
     dedup_set: set[str] = set()
     if req.dedup_hours > 0 and hasattr(storage, "list_records"):
         try:
             rows = await storage.list_records(page_size=500, max_pages=3)
             cutoff = int((time.time() - req.dedup_hours * 3600) * 1000)
-            for r in rows:
-                if r.get("question") == "【营销推广】" and r.get("time") and r["time"] >= cutoff:
-                    dedup_set.add(r.get("user_id", ""))
-        except Exception as e:
-            logger.warning("去重检查失败(非致命): %s", e)
+            for row in rows:
+                if (
+                    row.get("question") == "【营销推广】"
+                    and row.get("time") and row["time"] >= cutoff
+                ):
+                    dedup_set.add(row.get("customer_key", ""))
+        except Exception as exc:
+            logger.warning("去重检查失败(非致命): %s", exc)
 
     results = []
     success_count = 0
     skip_count = 0
     fail_count = 0
-
-    for uid in req.user_ids:
-        # 去重跳过
-        if uid in dedup_set:
-            results.append({"user_id": uid, "status": "skipped", "reason": f"{req.dedup_hours}小时内已发过"})
+    for index, target in enumerate(req.user_ids):
+        adapter_name, user_id = split_customer_key(target)
+        customer_key = make_customer_key(adapter_name, user_id)
+        platform_label = PLATFORM_LABELS.get(adapter_name, adapter_name)
+        adapter = adapters.get(adapter_name)
+        base_result = {
+            "customer_key": customer_key,
+            "user_id": user_id,
+            "platform": adapter_name,
+            "platform_label": platform_label,
+        }
+        if customer_key in dedup_set:
+            results.append({
+                **base_result,
+                "status": "skipped",
+                "reason": f"{req.dedup_hours}小时内已通过该渠道发送过",
+            })
             skip_count += 1
             continue
+        if adapter is None or not hasattr(adapter, "send_text"):
+            results.append({
+                **base_result,
+                "status": "failed",
+                "reason": f"渠道未启用或不支持主动发送：{platform_label}",
+            })
+            fail_count += 1
+            continue
 
-        # 查询客户信息用于飞书记录
         nickname = ""
         avatar = ""
         gender = 0
         remark = ""
-        tags = []
-        if hasattr(adapter, "get_full_customer_info"):
+        tags: list = []
+        getter = getattr(adapter, "get_full_customer_info", None) or getattr(
+            adapter, "get_customer_info", None
+        )
+        if getter:
             try:
-                info = await adapter.get_full_customer_info(uid)
-                nickname = info.get("nickname", "")
+                info = await getter(user_id) or {}
+                nickname = info.get("nickname") or info.get("name") or ""
                 avatar = info.get("avatar", "")
                 gender = info.get("gender", 0)
                 remark = info.get("remark", "")
                 tags = info.get("tags", [])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("营销发送前客户信息查询失败: customer=%s err=%s", customer_key, exc)
 
-        # 发送消息
         try:
-            ok = await adapter.send_text(uid, req.content)
+            ok = await adapter.send_text(user_id, req.content)
             if ok:
                 success_count += 1
-                results.append({"user_id": uid, "nickname": nickname, "status": "success"})
-                # 写入飞书
+                results.append({
+                    **base_result, "nickname": nickname, "status": "success"
+                })
                 if hasattr(storage, "save_campaign_message"):
                     try:
-                        await storage.save_campaign_message(uid, req.content, nickname, avatar, gender, remark, tags)
-                    except Exception as e:
-                        logger.warning("营销推广写入飞书失败: user=%s err=%s", uid, e)
+                        await storage.save_campaign_message(
+                            user_id, req.content, nickname, avatar, gender, remark, tags,
+                            adapter_name=adapter_name,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "营销推广写入飞书失败: customer=%s err=%s",
+                            customer_key, exc,
+                        )
             else:
                 fail_count += 1
-                results.append({"user_id": uid, "nickname": nickname, "status": "failed", "reason": "发送失败（可能超出48小时窗口）"})
-        except Exception as e:
+                results.append({
+                    **base_result,
+                    "nickname": nickname,
+                    "status": "failed",
+                    "reason": "发送失败（可能超出渠道会话窗口）",
+                })
+        except Exception as exc:
             fail_count += 1
-            results.append({"user_id": uid, "nickname": nickname, "status": "failed", "reason": str(e)})
+            results.append({
+                **base_result,
+                "nickname": nickname,
+                "status": "failed",
+                "reason": str(exc),
+            })
 
-        # 间隔等待（最后一条不用等）
-        if req.interval_sec > 0 and uid != req.user_ids[-1]:
+        if req.interval_sec > 0 and index < len(req.user_ids) - 1:
             await asyncio.sleep(req.interval_sec)
 
-    logger.info("营销推广群发完成: 总计%d 成功%d 跳过%d 失败%d",
-                len(req.user_ids), success_count, skip_count, fail_count)
-
+    logger.info(
+        "营销推广群发完成: 总计%d 成功%d 跳过%d 失败%d",
+        len(req.user_ids), success_count, skip_count, fail_count,
+    )
     return {
         "total": len(req.user_ids),
         "success": success_count,
@@ -680,15 +878,15 @@ async def toggle_campaign_task(task_id: str, req: dict = Body(...), x_admin_toke
     return {"ok": True, "task": updated}
 
 
-# 服务端记录的"最后已读时间"（user_id → timestamp），用于红点判断
+# 服务端记录的"最后已读时间"（customer_key → timestamp），用于红点判断
 _LAST_READ: dict[str, int] = {}
 
 
-@router.post("/customers/{user_id}/read")
-async def mark_customer_read(user_id: str, x_admin_token: str | None = Header(None)):
-    """标记某客户的消息为已读（清除红点）。"""
+@router.post("/customers/{customer_key:path}/read")
+async def mark_customer_read(customer_key: str, x_admin_token: str | None = Header(None)):
+    """按渠道客户标识标记已读。"""
     _check(x_admin_token)
-    _LAST_READ[user_id] = int(time.time() * 1000)
+    _LAST_READ[customer_key] = int(time.time() * 1000)
     return {"ok": True}
 
 
@@ -702,13 +900,15 @@ async def get_unread_count(x_admin_token: str | None = Header(None)):
     customers = await store.list_customers(page_size=100, max_pages=2)
     unread_count = 0
     unread_customers = []
-    for c in customers:
-        uid = c["user_id"]
-        last_msg_time = c.get("last_time", 0) or 0
-        last_read = _LAST_READ.get(uid, 0)
+    for customer in customers:
+        customer_key = customer.get("customer_key") or make_customer_key(
+            customer.get("adapter_name", "official_kf"), customer.get("user_id", "")
+        )
+        last_msg_time = customer.get("last_time", 0) or 0
+        last_read = _LAST_READ.get(customer_key, 0)
         if last_msg_time > last_read:
             unread_count += 1
-            unread_customers.append(uid)
+            unread_customers.append(customer_key)
     return {"unread_count": unread_count, "unread_customers": unread_customers}
 
 

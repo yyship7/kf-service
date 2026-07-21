@@ -19,7 +19,9 @@ class Platform(str, Enum):
     MOCK = "mock"
     PERSONAL_WECHAT = "personal_wechat"
     OFFICIAL_KF = "official_kf"
-    WECOM_SHOP_KF = "wecom_shop_kf"      # 微信小店客服 API（独立于企业微信客服）
+    WECOM_KF = "wecom_kf"              # 企业微信客服多场景
+    WX_SHOP_KF = "wx_shop_kf"          # 微信小店原生客服 API
+    WECOM_SHOP_KF = "wecom_shop_kf"    # 历史队列兼容，禁止新消息继续使用
 
 
 class MsgType(str, Enum):

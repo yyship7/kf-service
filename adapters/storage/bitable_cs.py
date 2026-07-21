@@ -18,6 +18,7 @@ save_qa() 方法：一次问答落一行。main 在 official/mock 流程里调�
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import Optional
@@ -26,6 +27,7 @@ import httpx
 
 from core.models import StandardMessage, StandardReply
 from core.logger import get_logger
+from core.operations_store import PLATFORM_LABELS, make_customer_key
 
 logger = get_logger(__name__)
 
@@ -35,8 +37,16 @@ _BASE = "https://open.feishu.cn/open-apis"
 _INTENT_OPTIONS = {"咨询价格", "投诉", "售后", "物流", "其他"}
 _EMOTION_OPTIONS = {"正常", "不满", "需预警"}
 
-# 新增的客户信息字段（飞书表可能尚未创建，写入失败时全部移除后重试）
+# 可选字段（飞书表可能尚未创建，启动后首次写入会尝试自动补齐）
 _OPTIONAL_CUSTOMER_FIELDS = ["客户昵称", "客户头像", "客户性别", "客户备注", "客户标签"]
+_OPERATIONAL_FIELDS = [
+    "平台", "客户标识", "会话ID", "消息ID", "处理人", "接单时间", "关闭时间", "处理结果"
+]
+_OPERATIONAL_FIELD_TYPES = {
+    "接单时间": 5,
+    "关闭时间": 5,
+}
+_SCHEMA_RETRY_SECONDS = 300
 
 # 客户画像字段（飞书表字段名 → ReplyMeta 属性名）
 _PROFILE_FIELDS = [
@@ -80,6 +90,9 @@ class BitableCSStorage:
         self._http: Optional[httpx.AsyncClient] = None
         self._profile_cache: dict[str, tuple[float, dict]] = {}
         self._profile_cache_ttl = 3600
+        self._schema_checked = False
+        self._schema_retry_at = 0.0
+        self._schema_lock = asyncio.Lock()
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -106,8 +119,72 @@ class BitableCSStorage:
         self._exp = time.time() + d.get("expire", 7200) - 60
         return self._token
 
-    async def _write_record(self, fields: dict, context: str = "") -> bool:
-        """底层写入方法，带渐进式降级：如果缺少可选字段则移除后重试。"""
+    async def _ensure_operational_fields(self) -> None:
+        """幂等补齐渠道与闭环字段；失败时降级并在冷却后重试。"""
+        if self._schema_checked or time.monotonic() < self._schema_retry_at:
+            return
+        async with self._schema_lock:
+            if self._schema_checked or time.monotonic() < self._schema_retry_at:
+                return
+            try:
+                token = await self._get_token()
+                url = (
+                    f"{_BASE}/bitable/v1/apps/{self.app_token}"
+                    f"/tables/{self.table_id}/fields"
+                )
+                headers = {"Authorization": f"Bearer {token}"}
+                response = await self._get_http().get(url, headers=headers)
+                data = response.json()
+                if data.get("code") != 0:
+                    raise RuntimeError(data.get("msg") or "字段列表读取失败")
+                existing = {
+                    item.get("field_name")
+                    for item in data.get("data", {}).get("items", [])
+                }
+                retry_required = False
+                for field_name in _OPERATIONAL_FIELDS:
+                    if field_name in existing:
+                        continue
+                    created = await self._get_http().post(
+                        url,
+                        headers=headers,
+                        json={
+                            "field_name": field_name,
+                            "type": _OPERATIONAL_FIELD_TYPES.get(field_name, 1),
+                        },
+                    )
+                    result = created.json()
+                    if result.get("code") != 0:
+                        retry_required = True
+                        logger.warning(
+                            "飞书运营字段创建失败，继续兼容旧表并稍后重试: "
+                            "field=%s code=%s msg=%s",
+                            field_name,
+                            result.get("code"),
+                            result.get("msg"),
+                        )
+                if retry_required:
+                    self._schema_retry_at = (
+                        time.monotonic() + _SCHEMA_RETRY_SECONDS
+                    )
+                else:
+                    self._schema_checked = True
+                    self._schema_retry_at = 0.0
+            except Exception as exc:
+                self._schema_retry_at = time.monotonic() + _SCHEMA_RETRY_SECONDS
+                logger.warning(
+                    "飞书运营字段检查失败，继续兼容旧表并稍后重试: %s",
+                    exc,
+                )
+
+    @staticmethod
+    def _created_record_id(data: dict) -> str | None:
+        record = data.get("data", {}).get("record", {})
+        return record.get("record_id") or data.get("data", {}).get("record_id")
+
+    async def _write_record(self, fields: dict, context: str = "") -> str | None:
+        """写入记录并返回 record_id；缺少可选字段时自动降级。"""
+        await self._ensure_operational_fields()
         token = await self._get_token()
         url = f"{_BASE}/bitable/v1/apps/{self.app_token}/tables/{self.table_id}/records"
         c = self._get_http()
@@ -115,35 +192,73 @@ class BitableCSStorage:
                          json={"fields": fields})
         d = r.json()
         if d.get("code") == 0:
-            return True
+            return self._created_record_id(d) or "created"
 
-        # 写入失败，检查是否是字段缺失（FieldNameNotFound / code=1254045）
         err_msg = d.get("msg", "")
-        all_optional = _OPTIONAL_CUSTOMER_FIELDS + [f[0] for f in _PROFILE_FIELDS]
-        has_optional = any(f in fields for f in all_optional)
-        if has_optional:
-            removed = [f for f in all_optional if f in fields]
-            for f in removed:
-                fields.pop(f)
-            logger.warning("%s写入失败(code=%s msg=%s)，移除可选字段%s后重试",
-                           context, d.get("code"), err_msg, removed)
-            r2 = await c.post(url, headers={"Authorization": f"Bearer {token}"},
-                              json={"fields": fields})
+        all_optional = (
+            _OPTIONAL_CUSTOMER_FIELDS + _OPERATIONAL_FIELDS
+            + [field_name for field_name, _ in _PROFILE_FIELDS]
+        )
+        removed = [field_name for field_name in all_optional if field_name in fields]
+        if removed:
+            fallback_fields = dict(fields)
+            for field_name in removed:
+                fallback_fields.pop(field_name, None)
+            logger.warning(
+                "%s写入失败(code=%s msg=%s)，移除可选字段%s后重试",
+                context, d.get("code"), err_msg, removed,
+            )
+            r2 = await c.post(
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                json={"fields": fallback_fields},
+            )
             d2 = r2.json()
             if d2.get("code") == 0:
-                logger.info("%s降级写入成功（缺字段），请在飞书表中添加: %s", context, removed)
-                return True
-            logger.error("%s降级重试仍失败 code=%s msg=%s", context, d2.get("code"), d2.get("msg"))
+                logger.info("%s降级写入成功（缺字段）: %s", context, removed)
+                return self._created_record_id(d2) or "created"
+            logger.error(
+                "%s降级重试仍失败 code=%s msg=%s",
+                context, d2.get("code"), d2.get("msg"),
+            )
         else:
             logger.error("%s写入失败 code=%s msg=%s", context, d.get("code"), err_msg)
+        return None
+
+    async def _update_record(self, record_id: str, fields: dict, context: str = "") -> bool:
+        if not record_id or record_id == "created":
+            return False
+        token = await self._get_token()
+        url = (
+            f"{_BASE}/bitable/v1/apps/{self.app_token}/tables/{self.table_id}"
+            f"/records/{record_id}"
+        )
+        response = await self._get_http().put(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            json={"fields": fields},
+        )
+        data = response.json()
+        if data.get("code") == 0:
+            return True
+        logger.warning(
+            "%s更新失败: record=%s code=%s msg=%s",
+            context, record_id, data.get("code"), data.get("msg"),
+        )
         return False
 
-    async def save_qa(self, msg: StandardMessage, reply: StandardReply) -> bool:
-        """一次问答落一行，字段名对齐用户飞书表。返回是否成功。"""
-        # 飞书日期字段(type=5)要求毫秒时间戳(数字)
+    async def save_qa(
+        self, msg: StandardMessage, reply: StandardReply, adapter_name: str = "official_kf"
+    ) -> str | None:
+        """一次问答落一行，并返回记录ID供异步画像回写。"""
+        customer_key = make_customer_key(adapter_name, msg.user_id)
         fields = {
             "时间": msg.timestamp,
             "用户ID": msg.user_id,
+            "平台": adapter_name,
+            "客户标识": customer_key,
+            "会话ID": msg.session_id,
+            "消息ID": msg.msg_id,
             "客户昵称": msg.customer_name or "",
             "客户头像": msg.customer_avatar or "",
             "客户性别": _gender_text(msg.customer_gender),
@@ -156,12 +271,20 @@ class BitableCSStorage:
             "情绪风险": _safe_emotion(reply.meta.emotion_risk),
             "是否已处理": "待处理" if reply.need_human else "已处理",
         }
-        # 追加画像字段（飞书表可能尚未创建这些字段，_write_record 会自动降级）
         for feishu_name, attr_name in _PROFILE_FIELDS:
-            val = getattr(reply.meta, attr_name, None)
-            if val:
-                fields[feishu_name] = val
+            value = getattr(reply.meta, attr_name, None)
+            if value:
+                fields[feishu_name] = value
         return await self._write_record(fields, context="save_qa")
+
+    async def update_qa_metadata(self, record_id: str, reply: StandardReply) -> bool:
+        """将发送后异步生成的总结与画像回写到原问答记录。"""
+        fields = {"会话总结": reply.meta.summary or ""}
+        for feishu_name, attr_name in _PROFILE_FIELDS:
+            value = getattr(reply.meta, attr_name, None)
+            if value:
+                fields[feishu_name] = value
+        return await self._update_record(record_id, fields, context="异步画像")
 
     def get_cached_customer_profile(self, user_id: str) -> dict | None:
         """关键回复路径只读内存缓存，绝不访问飞书网络。"""
@@ -184,14 +307,23 @@ class BitableCSStorage:
         if profile:
             self._profile_cache[user_id] = (time.time(), profile)
 
-    async def save_human_reply(self, user_id: str, content: str, nickname: str = "",
-                                avatar: str = "", gender: int = 0,
-                                remark: str = "", tags: list = None) -> bool:
-        """人工回复落一行到飞书表，标记为人工回复，便于后续跟进复盘。
-        复用已有字段：用户问题标记为【人工回复】，AI回复字段存人工内容。"""
+    async def save_human_reply(
+        self, user_id: str, content: str, nickname: str = "", avatar: str = "",
+        gender: int = 0, remark: str = "", tags: list | None = None,
+        adapter_name: str = "official_kf", assignee: str = "后台同事",
+    ) -> bool:
+        """记录同事回复，并保留渠道与处理人。"""
+        now_ms = int(time.time() * 1000)
+        customer_key = make_customer_key(adapter_name, user_id)
         fields = {
-            "时间": int(time.time() * 1000),
+            "时间": now_ms,
             "用户ID": user_id,
+            "平台": adapter_name,
+            "客户标识": customer_key,
+            "处理人": assignee,
+            "接单时间": now_ms,
+            "关闭时间": now_ms,
+            "处理结果": "已通过后台回复客户",
             "客户昵称": nickname,
             "客户头像": avatar,
             "客户性别": _gender_text(gender),
@@ -200,23 +332,27 @@ class BitableCSStorage:
             "用户问题": "【人工回复】",
             "AI回复": content,
             "意图标签": "其他",
-            "会话总结": "人工干预回复",
+            "会话总结": "同事接管并回复",
             "情绪风险": "正常",
             "是否已处理": "已处理",
         }
-        ok = await self._write_record(fields, context="人工回复")
-        if ok:
-            logger.info("人工回复已写入飞书: user=%s", user_id)
-        return ok
+        record_id = await self._write_record(fields, context="人工回复")
+        if record_id:
+            logger.info("人工回复已写入飞书: customer=%s", customer_key)
+        return bool(record_id)
 
-    async def save_campaign_message(self, user_id: str, content: str, nickname: str = "",
-                                    avatar: str = "", gender: int = 0,
-                                    remark: str = "", tags: list = None) -> bool:
-        """营销推广消息落一行到飞书表，标记为营销推广，便于后续效果追踪。
-        与 save_human_reply 类似但用不同标记区分。"""
+    async def save_campaign_message(
+        self, user_id: str, content: str, nickname: str = "", avatar: str = "",
+        gender: int = 0, remark: str = "", tags: list | None = None,
+        adapter_name: str = "official_kf",
+    ) -> bool:
+        """营销消息落库并保留实际发送渠道。"""
+        customer_key = make_customer_key(adapter_name, user_id)
         fields = {
             "时间": int(time.time() * 1000),
             "用户ID": user_id,
+            "平台": adapter_name,
+            "客户标识": customer_key,
             "客户昵称": nickname,
             "客户头像": avatar,
             "客户性别": _gender_text(gender),
@@ -229,10 +365,10 @@ class BitableCSStorage:
             "情绪风险": "正常",
             "是否已处理": "已处理",
         }
-        ok = await self._write_record(fields, context="营销推广")
-        if ok:
-            logger.info("营销推广已写入飞书: user=%s", user_id)
-        return ok
+        record_id = await self._write_record(fields, context="营销推广")
+        if record_id:
+            logger.info("营销推广已写入飞书: customer=%s", customer_key)
+        return bool(record_id)
 
     async def list_records(self, page_size: int = 100, max_pages: int = 10) -> list[dict]:
         """读交互记录供管理页展示（按时间倒序，最新在前）。
@@ -261,9 +397,25 @@ class BitableCSStorage:
             for it in items:
                 f = it.get("fields", {})
                 ts = f.get("时间")
+                user_id = _txt(f.get("用户ID"))
+                adapter_name = _txt(f.get("平台")) or "official_kf"
+                customer_key = _txt(f.get("客户标识")) or make_customer_key(
+                    adapter_name, user_id
+                )
                 row = {
+                    "record_id": it.get("record_id", ""),
                     "time": ts if isinstance(ts, (int, float)) else None,
-                    "user_id": _txt(f.get("用户ID")),
+                    "user_id": user_id,
+                    "adapter_name": adapter_name,
+                    "platform": adapter_name,
+                    "platform_label": PLATFORM_LABELS.get(adapter_name, adapter_name),
+                    "customer_key": customer_key,
+                    "session_id": _txt(f.get("会话ID")),
+                    "msg_id": _txt(f.get("消息ID")),
+                    "assignee": _txt(f.get("处理人")),
+                    "accepted_at": f.get("接单时间") if isinstance(f.get("接单时间"), (int, float)) else None,
+                    "resolved_at": f.get("关闭时间") if isinstance(f.get("关闭时间"), (int, float)) else None,
+                    "resolution_note": _txt(f.get("处理结果")),
                     "customer_name": _txt(f.get("客户昵称")),
                     "customer_avatar": _txt(f.get("客户头像")),
                     "customer_gender": _txt(f.get("客户性别")),
@@ -298,23 +450,23 @@ class BitableCSStorage:
         rows = await self.list_records(page_size=page_size, max_pages=max_pages)
         if not rows:
             return []
-        # 按 user_id 分组
+        # 按渠道命名空间客户标识分组，防止不同平台同名ID碰撞
         groups: dict[str, list] = {}
-        for r in rows:
-            uid = r.get("user_id", "")
-            if not uid:
+        for row in rows:
+            customer_key = row.get("customer_key", "")
+            if not customer_key:
                 continue
-            if uid not in groups:
-                groups[uid] = []
-            groups[uid].append(r)
-        # 构建客户卡片
+            groups.setdefault(customer_key, []).append(row)
         customers = []
-        for uid, msgs in groups.items():
-            # 按时间正序排列消息（旧→新）
+        for customer_key, msgs in groups.items():
             msgs.sort(key=lambda x: x.get("time") or 0)
-            first = msgs[-1]  # 最新一条记录用于取客户信息
+            first = msgs[-1]
             customer = {
-                "user_id": uid,
+                "customer_key": customer_key,
+                "user_id": first.get("user_id", ""),
+                "adapter_name": first.get("adapter_name", "official_kf"),
+                "platform": first.get("adapter_name", "official_kf"),
+                "platform_label": first.get("platform_label", "公众号客服"),
                 "nickname": first.get("customer_name", ""),
                 "avatar": first.get("customer_avatar", ""),
                 "gender": first.get("customer_gender", ""),
@@ -332,22 +484,69 @@ class BitableCSStorage:
         customers.sort(key=lambda x: x["last_time"] or 0, reverse=True)
         return customers
 
-    async def get_customer_profile(self, user_id: str) -> dict:
-        """获取指定客户的最新画像快照（取最近一条记录的画像字段）。
-        供 webhook 在处理新消息时注入到 StandardMessage.customer_profile。"""
-        cached = self.get_cached_customer_profile(user_id)
+    async def claim_pending_records(
+        self, customer_key: str, assignee: str, msg_id: str = ""
+    ) -> int:
+        """为对应交接问答写入处理人与接单时间，但保持待处理状态。"""
+        rows = await self.list_records(page_size=500, max_pages=5)
+        now_ms = int(time.time() * 1000)
+        updated = 0
+        for row in rows:
+            if row.get("customer_key") != customer_key or row.get("status") != "待处理":
+                continue
+            row_msg_id = row.get("msg_id", "")
+            if msg_id and row_msg_id != msg_id:
+                continue
+            if await self._update_record(
+                row.get("record_id", ""),
+                {
+                    "处理人": assignee or "后台同事",
+                    "接单时间": row.get("accepted_at") or now_ms,
+                },
+                context="接单待处理记录",
+            ):
+                updated += 1
+        return updated
+
+    async def resolve_pending_records(
+        self, customer_key: str, assignee: str, note: str = ""
+    ) -> int:
+        """关闭该渠道客户的历史待处理问答，并写入完整处理信息。"""
+        rows = await self.list_records(page_size=500, max_pages=5)
+        now_ms = int(time.time() * 1000)
+        updated = 0
+        for row in rows:
+            if row.get("customer_key") != customer_key or row.get("status") != "待处理":
+                continue
+            if await self._update_record(
+                row.get("record_id", ""),
+                {
+                    "是否已处理": "已处理",
+                    "处理人": assignee or "后台同事",
+                    "接单时间": row.get("accepted_at") or now_ms,
+                    "关闭时间": now_ms,
+                    "处理结果": note[:2000] or "后台同事已完成处理",
+                },
+                context="关闭待处理记录",
+            ):
+                updated += 1
+        return updated
+
+    async def get_customer_profile(self, customer_key: str) -> dict | None:
+        """按渠道客户标识获取最新画像快照。"""
+        cached = self.get_cached_customer_profile(customer_key)
         if cached:
             return cached
         rows = await self.list_records(page_size=500, max_pages=3)
-        for r in rows:
-            if r.get("user_id") == user_id:
+        for row in rows:
+            if row.get("customer_key") == customer_key:
                 profile = {}
                 for feishu_name, _ in _PROFILE_FIELDS:
-                    val = r.get(feishu_name, "")
-                    if val:
-                        profile[feishu_name] = val
+                    value = row.get(feishu_name, "")
+                    if value:
+                        profile[feishu_name] = value
                 if profile:
-                    self._profile_cache[user_id] = (time.time(), profile)
+                    self._profile_cache[customer_key] = (time.time(), profile)
                     return profile
                 return None
         return None

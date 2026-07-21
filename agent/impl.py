@@ -1,18 +1,17 @@
 """agent.impl — 自建智能体实现（唯一允许 import LLM SDK 的文件，RULE-6）。
 
 知识库策略：
-  1) 文本类(.md/.txt)按关键词局部检索（非全量塞入），取最相关片段拼进 prompt。
-  2) 上传类文件(.pdf/.docx 等)存 knowledge/ 目录，agent 可按文件名引用。
-  3) 启用 web_search_enabled 时，知识库无答案 → agent-reach Exa 搜索互联网 → 结果拼进上下文。
+  1) 所有支持格式在上传时抽取为文本，按关键词局部检索最相关片段。
+  2) 启用 web_search_enabled 时，知识库无答案 → agent-reach Exa 搜索互联网 → 结果拼进上下文。
 
-打标策略：一次 LLM 调用同时产出回复与标签，解析进 StandardReply.meta。
+打标策略：首答只生成回复、交接判断和核心意图；完整画像在发送成功后异步生成。
 
 动态配置：模型/温度/system prompt/额外人设/关联人工策略/搜索开关从 admin_config.json 读取，
     每次 handle 时重新加载，改完即时生效、无需重启。
 LLM key 缺失时走规则桩(_rule_based)可离线跑通主干。
 
 健壮性：
-    - AsyncOpenAI 客户端在 __init__ 中创建一次并复用（不每次 handle 重建）。
+    - AsyncOpenAI 客户端按 API Key/Base URL 复用，支持首答与画像并发。
     - LLM 调用设 timeout=15s，失败或空响应自动切换备用模型。
     - JSON 兼容代码围栏与前后说明；标签越界局部降级，不丢弃有效回复。
     - 维护最近 N 轮会话上下文，拼进 messages 提升多轮体验。
@@ -32,6 +31,7 @@ from collections import deque
 
 from core.models import StandardMessage, StandardReply, ReplyMeta, MsgType, ModelInfo
 from admin.config_store import load_config
+from admin import kb_store
 from core.logger import get_logger
 
 logger = get_logger(__name__)
@@ -156,21 +156,19 @@ class SelfHostedAgent:
     """实现 AgentInterface 协议。配置每次 handle 动态读，管理页改完即时生效。"""
 
     def __init__(self):
-        self._client = None
-        self._last_api_key = ""
-        self._last_base_url = ""
+        self._clients: dict[tuple[str, str], object] = {}
         self._history: Dict[str, Deque[dict]] = {}
 
     def _get_client(self, api_key: str, base_url: str):
-        """创建或复用 AsyncOpenAI 客户端。api_key/base_url 变化时自动重建。"""
-        if self._client is None or self._last_api_key != api_key or self._last_base_url != base_url:
+        """按 API Key/Base URL 创建并复用客户端，避免并发任务相互覆盖。"""
+        cache_key = (api_key, base_url)
+        client = self._clients.get(cache_key)
+        if client is None:
             from openai import AsyncOpenAI
-            self._client = AsyncOpenAI(
-                api_key=api_key, base_url=base_url, timeout=15.0)
-            self._last_api_key = api_key
-            self._last_base_url = base_url
-            logger.info("LLM 客户端已（重新）创建: base_url=%s", base_url)
-        return self._client
+            client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=15.0)
+            self._clients[cache_key] = client
+            logger.info("LLM 客户端已创建: base_url=%s", base_url)
+        return client
 
     @staticmethod
     def _build_model_chain(primary_model: str) -> List[str]:
@@ -251,9 +249,7 @@ class SelfHostedAgent:
         return terms
 
     def _retrieve_knowledge(self, query: str) -> List[str]:
-        """局部知识检索：遍历 .md/.txt 文件，按关键词匹配取相关段落。
-        简单实现：把每个文件按段落分，匹配查询中的关键词，取命中的段落。
-        未来可替换为向量检索。"""
+        """在所有已成功抽取的知识文档中按关键词匹配相关段落。"""
         if not _KNOWLEDGE_DIR.exists():
             return []
         scored: list[tuple[int, str]] = []
@@ -261,18 +257,22 @@ class SelfHostedAgent:
         if not keywords:
             return []
 
-        for f in sorted(_KNOWLEDGE_DIR.glob("*")):
-            if f.suffix.lower() not in (".md", ".txt") or not f.is_file():
-                continue
-            text = f.read_text(encoding="utf-8", errors="ignore")
-            # 按空行分段
+        if _KNOWLEDGE_DIR.resolve() == kb_store._KB_DIR.resolve():
+            documents = kb_store.iter_search_documents()
+        else:
+            documents = (
+                (f.stem, f.read_text(encoding="utf-8", errors="ignore"))
+                for f in sorted(_KNOWLEDGE_DIR.glob("*"))
+                if f.suffix.lower() in (".md", ".txt") and f.is_file()
+            )
+        for title, text in documents:
             paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
             for para in paragraphs:
-                haystack = f"{f.stem}\n{para}".lower()
+                haystack = f"{title}\n{para}".lower()
                 matched = [term for term in keywords if term in haystack]
                 if matched:
                     score = sum(len(term) ** 2 for term in matched)
-                    scored.append((score, f"# {f.stem}\n{para[:800]}"))
+                    scored.append((score, f"# {title}\n{para[:800]}"))
         scored.sort(key=lambda item: item[0], reverse=True)
         snippets = [snippet for _, snippet in scored[:10]]
         logger.info("知识检索: query_len=%d terms=%d hits=%d", len(query), len(keywords), len(snippets))
@@ -558,8 +558,8 @@ class SelfHostedAgent:
         return self._validate_customer_reply(text[:4000])
 
     async def _llm_based(self, msg: StandardMessage) -> StandardReply:
-        """真实 LLM：一次调用同时返回回复与全部标签(JSON)。
-        model/temperature/prompt 每次动态读配置。
+        """真实 LLM 首答：只返回顾客正文、交接判断和核心分类。
+        完整总结与客户画像由 enrich_metadata 在回复发送后异步生成。
         模型降级：主模型失败 → 按 MODEL_REGISTRY fallback 链自动切换。
         健壮性：每个模型 timeout=15s，不可用响应直接切换下一个模型。
         搜索增强：启用 web_search 且用户明确要求联网时，才调用 Exa。"""
@@ -588,22 +588,13 @@ class SelfHostedAgent:
         history = self._history_for_message(msg)
         messages = [
             {"role": "system", "content": system_prompt +
-             "\n\n严格输出 JSON，字段与取值约束："
-             "reply(给用户的回复文本)；"
-             "intent(意图，只能从[咨询价格,投诉,售后,物流,其他]中选一个)；"
-             "confidence(0-1)；"
-             "need_human(bool，投诉/退货/无法处理等敏感诉求为true)；"
-             "is_fallback(bool，是否走了兜底)；"
-             "summary(一句话会话总结)；"
-             "emotion_risk(情绪风险，只能从[正常,不满,需预警]中选一个)；"
-             "purchase_intent(购买意愿，只能从[高,中,低,无]中选一个)；"
-             "personality(性格倾向，只能从[急躁型,温和型,犹豫型,理性型]中选一个)；"
-             "communication_pref(沟通偏好，只能从[简洁,详细,友好,专业]中选一个)；"
-             "product_focus(产品关注点，只能从[价格,质量,功能,服务,其他]中选一个)；"
-             "price_sensitivity(价格敏感度，只能从[高,中,低]中选一个)；"
-             "decision_stage(决策阶段，只能从[认知,考虑,对比,决策,复购]中选一个)；"
-             "service_pref(服务偏好，只能从[自助,人工,混合]中选一个)；"
-             "sentiment(情感倾向，只能从[积极,中性,消极]中选一个)"},
+             "\n\n只输出一个简洁 JSON 对象，不要输出解释或额外字段："
+             "reply(给顾客的完整回复正文，必填且非空)；"
+             "need_human(bool，投诉、退换退款、强烈不满或无法准确处理时为true)；"
+             "intent(只能从[咨询价格,投诉,售后,物流,其他]中选一个)；"
+             "emotion_risk(只能从[正常,不满,需预警]中选一个)；"
+             "confidence(0-1)。"
+             "不要在首答中分析客户画像、性格、购买意愿或输出会话总结。"},
         ]
         # 注入客户画像（从飞书拉取的历史画像快照，供 LLM 个性化回复）
         if msg.customer_profile:
@@ -639,7 +630,7 @@ class SelfHostedAgent:
                     temperature=temperature,
                     messages=messages,
                     response_format={"type": "json_object"},
-                    max_tokens=800,
+                    max_tokens=500,
                 )
                 try:
                     choice_result = resp.choices[0]
@@ -693,6 +684,89 @@ class SelfHostedAgent:
         if msg.conversation_history is None:
             self._append_history(msg.session_id, msg.content, reply.content)
         return reply
+
+    @classmethod
+    def _merge_enriched_metadata(cls, base: ReplyMeta, data: dict) -> ReplyMeta:
+        """只合并内部画像字段，不允许后台分析改写首答正文或交接判断。"""
+        values = base.model_dump()
+        summary = str(data.get("summary") or "").strip()
+        if summary:
+            values["summary"] = summary[:1000]
+        for name in (
+            "purchase_intent", "personality", "communication_pref",
+            "product_focus", "price_sensitivity", "decision_stage",
+            "service_pref", "sentiment",
+        ):
+            allowed, _ = _META_CHOICES[name]
+            value = data.get(name)
+            if value in allowed:
+                values[name] = value
+        return ReplyMeta(**values)
+
+    async def enrich_metadata(
+        self, msg: StandardMessage, reply: StandardReply
+    ) -> ReplyMeta:
+        """回复发送成功后生成总结和画像；失败只影响画像，不影响顾客会话。"""
+        cfg = load_config()
+        primary_model = (cfg.get("agent", {}) or {}).get("model") or _DEFAULT_MODEL
+        history = self._history_for_message(msg)[-6:]
+        transcript = "\n".join(
+            f"{'顾客' if turn.get('role') == 'user' else '客服'}：{turn.get('content', '')}"
+            for turn in history
+        )
+        if transcript:
+            transcript += "\n"
+        transcript += f"顾客：{msg.content}\n客服：{reply.content}"
+        profile_text = json.dumps(msg.customer_profile or {}, ensure_ascii=False)
+        messages = [{
+            "role": "system",
+            "content": (
+                "你是客服运营分析员，只分析已经发生的对话，不向顾客说话。"
+                "严格输出 JSON，不要输出解释。字段："
+                "summary(一句话客观总结)；"
+                "purchase_intent([高,中,低,无])；"
+                "personality([急躁型,温和型,犹豫型,理性型])；"
+                "communication_pref([简洁,详细,友好,专业])；"
+                "product_focus([价格,质量,功能,服务,其他])；"
+                "price_sensitivity([高,中,低])；"
+                "decision_stage([认知,考虑,对比,决策,复购])；"
+                "service_pref([自助,人工,混合])；"
+                "sentiment([积极,中性,消极])。"
+                "证据不足的字段填 null，不得猜测。"
+            ),
+        }, {
+            "role": "user",
+            "content": f"历史画像：{profile_text}\n本次对话：\n{transcript}",
+        }]
+
+        model_chain = self._build_model_chain(primary_model)
+        for fallback_model in (_DEFAULT_MODEL, "deepseek-v4-flash", "hy3"):
+            if fallback_model not in model_chain:
+                model_chain.append(fallback_model)
+        last_error: Exception | None = None
+        for model in model_chain:
+            model_info = MODEL_REGISTRY.get(model, {})
+            api_key = model_info.get("api_key", "")
+            base_url = model_info.get("base_url", "")
+            if not api_key:
+                continue
+            try:
+                client = self._get_client(api_key, base_url)
+                response = await client.chat.completions.create(
+                    model=model,
+                    temperature=0,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    max_tokens=400,
+                )
+                data = self._parse_model_json(response.choices[0].message.content)
+                return self._merge_enriched_metadata(reply.meta, data)
+            except Exception as exc:
+                last_error = exc
+                logger.warning("异步画像分析失败，尝试下一模型: model=%s err=%s", model, exc)
+        if last_error:
+            logger.error("异步画像分析全部失败，保留首答元数据: %s", last_error)
+        return reply.meta.model_copy(deep=True)
 
     async def set_model(self, model_id: str) -> None:
         pass  # 模型通过管理页配置切换，此方法保留兼容接口

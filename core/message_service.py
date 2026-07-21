@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sqlite3
 import time
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 
 from core.logger import get_logger
 from core.models import ConversationTurn, StandardMessage, StandardReply
+from core.operations_store import OperationsStore, make_customer_key
 
 logger = get_logger(__name__)
 
@@ -28,6 +30,7 @@ class ReliableMessageService:
         self._inbox_wakeup = asyncio.Event()
         self._callback_wakeup = asyncio.Event()
         self._llm_limit = asyncio.Semaphore(4)
+        self._metadata_limit = asyncio.Semaphore(2)
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._callback_locks: dict[str, asyncio.Lock] = {}
         self._send_locks: dict[str, asyncio.Lock] = {}
@@ -35,6 +38,7 @@ class ReliableMessageService:
         self._send_interval = 0.05
         self._managed_tasks: set[asyncio.Task] = set()
         self._init_db()
+        self.operations = OperationsStore(self.db_path)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -44,9 +48,17 @@ class ReliableMessageService:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
+            existing_columns = {
+                row["name"]: row for row in conn.execute("PRAGMA table_info(inbox)").fetchall()
+            }
+            if existing_columns and "id" not in existing_columns:
+                # 旧表以 msg_id 为全局主键，迁移后保留原ID并按渠道复合去重
+                conn.execute("DROP INDEX IF EXISTS idx_inbox_ready")
+                conn.execute("ALTER TABLE inbox RENAME TO inbox_legacy")
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS inbox (
-                    msg_id TEXT PRIMARY KEY,
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    msg_id TEXT NOT NULL,
                     adapter_name TEXT NOT NULL,
                     payload TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
@@ -54,9 +66,20 @@ class ReliableMessageService:
                     available_at REAL NOT NULL,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
-                    last_error TEXT
+                    last_error TEXT,
+                    UNIQUE(adapter_name, msg_id)
                 )"""
             )
+            if existing_columns and "id" not in existing_columns:
+                conn.execute(
+                    """INSERT OR IGNORE INTO inbox
+                       (msg_id, adapter_name, payload, status, attempts, available_at,
+                        created_at, updated_at, last_error)
+                       SELECT msg_id, adapter_name, payload, status, attempts, available_at,
+                              created_at, updated_at, last_error
+                       FROM inbox_legacy"""
+                )
+                conn.execute("DROP TABLE inbox_legacy")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_ready ON inbox(status, available_at)")
             conn.execute("UPDATE inbox SET status='pending' WHERE status='processing'")
             conn.execute(
@@ -72,6 +95,23 @@ class ReliableMessageService:
                 )"""
             )
             conn.execute("UPDATE callback_events SET status='pending' WHERE status='processing'")
+            history_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='conversation_history'"
+            ).fetchone()
+            history_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(conversation_history)").fetchall()
+            }
+            history_sql = "".join(((history_row["sql"] if history_row else "") or "").lower().split())
+            migrate_history = bool(
+                history_row
+                and "unique(adapter_name,msg_id,role)" not in history_sql
+            )
+            if migrate_history:
+                # 更早版本可能只有 UNIQUE(msg_id, role)，即使后补 adapter_name 列仍会跨渠道冲突
+                conn.execute("DROP INDEX IF EXISTS idx_history_session")
+                conn.execute("DROP INDEX IF EXISTS idx_history_message")
+                conn.execute("ALTER TABLE conversation_history RENAME TO conversation_history_legacy")
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS conversation_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,13 +124,19 @@ class ReliableMessageService:
                     UNIQUE(adapter_name, msg_id, role)
                 )"""
             )
-            history_columns = {
-                row["name"] for row in conn.execute("PRAGMA table_info(conversation_history)").fetchall()
-            }
-            if "adapter_name" not in history_columns:
-                conn.execute(
-                    "ALTER TABLE conversation_history ADD COLUMN adapter_name TEXT NOT NULL DEFAULT ''"
+            if migrate_history:
+                adapter_expr = (
+                    "CASE WHEN adapter_name='' THEN 'official_kf' ELSE adapter_name END"
+                    if "adapter_name" in history_columns
+                    else "'official_kf'"
                 )
+                conn.execute(
+                    f"""INSERT OR IGNORE INTO conversation_history
+                        (adapter_name, session_id, msg_id, role, content, created_at)
+                        SELECT {adapter_expr}, session_id, msg_id, role, content, created_at
+                        FROM conversation_history_legacy"""
+                )
+                conn.execute("DROP TABLE conversation_history_legacy")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_history_session ON conversation_history(adapter_name, session_id, id DESC)"
             )
@@ -246,8 +292,8 @@ class ReliableMessageService:
             ).fetchall()
             if rows:
                 conn.executemany(
-                    "UPDATE inbox SET status='processing', updated_at=? WHERE msg_id=?",
-                    [(now, row["msg_id"]) for row in rows],
+                    "UPDATE inbox SET status='processing', updated_at=? WHERE id=?",
+                    [(now, row["id"]) for row in rows],
                 )
             return rows
 
@@ -281,7 +327,8 @@ class ReliableMessageService:
 
     async def _process_row(self, row: sqlite3.Row) -> None:
         msg = StandardMessage.model_validate_json(row["payload"])
-        lock = self._session_locks.setdefault(msg.session_id, asyncio.Lock())
+        session_key = f"{row['adapter_name']}:{msg.session_id}"
+        lock = self._session_locks.setdefault(session_key, asyncio.Lock())
         async with lock:
             try:
                 await self._process_message(msg, row["adapter_name"], float(row["created_at"]))
@@ -291,28 +338,29 @@ class ReliableMessageService:
                 status = "failed" if attempts >= 8 else "pending"
                 with self._connect() as conn:
                     conn.execute(
-                        "UPDATE inbox SET status=?, attempts=?, available_at=?, updated_at=?, last_error=? WHERE msg_id=?",
-                        (status, attempts, time.time() + delay, time.time(), str(exc)[:1000], msg.msg_id),
+                        "UPDATE inbox SET status=?, attempts=?, available_at=?, updated_at=?, last_error=? WHERE id=?",
+                        (status, attempts, time.time() + delay, time.time(), str(exc)[:1000], row["id"]),
                     )
                 logger.error("消息处理失败，将%s: msg_id=%s attempts=%d err=%s", "终止" if status == "failed" else "重试", msg.msg_id, attempts, exc)
             else:
                 with self._connect() as conn:
                     conn.execute(
-                        "UPDATE inbox SET status='done', updated_at=?, last_error=NULL WHERE msg_id=?",
-                        (time.time(), msg.msg_id),
+                        "UPDATE inbox SET status='done', updated_at=?, last_error=NULL WHERE id=?",
+                        (time.time(), row["id"]),
                     )
 
     async def _process_message(self, msg: StandardMessage, adapter_name: str, queued_at: float) -> None:
         started = time.perf_counter()
         adapter = self.adapters[adapter_name]
+        customer_key = make_customer_key(adapter_name, msg.user_id)
         msg.conversation_history = self._load_history(adapter_name, msg.session_id)
         if hasattr(self.storage, "get_cached_customer_profile"):
             try:
-                profile = self.storage.get_cached_customer_profile(msg.user_id)
+                profile = self.storage.get_cached_customer_profile(customer_key)
                 if profile:
                     msg.customer_profile = profile
             except Exception as exc:
-                logger.warning("读取客户画像缓存失败: user=%s err=%s", msg.user_id, exc)
+                logger.warning("读取客户画像缓存失败: customer=%s err=%s", customer_key, exc)
 
         llm_started = time.perf_counter()
         async with self._llm_limit:
@@ -341,12 +389,19 @@ class ReliableMessageService:
         send_ms = int((time.perf_counter() - send_started) * 1000)
         total_ms = int((time.perf_counter() - started) * 1000)
         queue_wait_ms = max(0, int((time.time() - queued_at) * 1000) - total_ms)
+        try:
+            self.operations.record_interaction(msg, reply, adapter_name, total_ms)
+        except Exception as exc:
+            logger.error("运营指标写入失败(不重发用户回复): msg_id=%s err=%s", msg.msg_id, exc)
         logger.info(
             "用户回复已发送: msg_id=%s user=%s intent=%s queue_wait_ms=%d llm_ms=%d send_ms=%d total_ms=%d fallback=%s",
             msg.msg_id, msg.user_id, reply.meta.intent, queue_wait_ms,
             llm_ms, send_ms, total_ms, reply.meta.is_fallback,
         )
-        self.spawn(self._post_process(msg, reply, adapter), f"post-process-{msg.msg_id}")
+        self.spawn(
+            self._post_process(msg, reply, adapter, adapter_name),
+            f"post-process-{msg.msg_id}",
+        )
 
     async def _rate_limited_send(self, adapter_name: str, adapter: Any, reply: StandardReply):
         """按平台串行节流，默认限制为每秒最多20次发送。"""
@@ -360,28 +415,94 @@ class ReliableMessageService:
             self._next_send_at[adapter_name] = asyncio.get_running_loop().time() + self._send_interval
             return result
 
-    async def _post_process(self, msg: StandardMessage, reply: StandardReply, adapter: Any) -> None:
+    async def _post_process(
+        self, msg: StandardMessage, reply: StandardReply, adapter: Any, adapter_name: str
+    ) -> None:
         from admin.config_store import load_config
         cfg = load_config()
         handoff = cfg.get("handoff", {}) or {}
+        customer_key = make_customer_key(adapter_name, msg.user_id)
+        case_id: str | None = None
+        if reply.need_human:
+            try:
+                case_id = self.operations.open_handoff_case(msg, reply, adapter_name)
+            except Exception as exc:
+                logger.error("交接工单创建失败: msg_id=%s err=%s", msg.msg_id, exc)
+
+        transfer_status = "disabled"
         try:
-            if reply.need_human and handoff.get("auto_transfer") and hasattr(adapter, "transfer_to_human"):
-                await adapter.transfer_to_human(msg.user_id)
+            if reply.need_human and handoff.get("auto_transfer"):
+                if hasattr(adapter, "transfer_to_human"):
+                    transferred = await adapter.transfer_to_human(msg.user_id)
+                    transfer_status = "success" if transferred else "failed"
+                else:
+                    transfer_status = "unsupported"
         except Exception as exc:
+            transfer_status = "failed"
             logger.error("转人工失败(不重发用户回复): msg_id=%s err=%s", msg.msg_id, exc)
+        if case_id:
+            try:
+                self.operations.update_case_delivery(
+                    case_id, transfer_status=transfer_status
+                )
+            except Exception as exc:
+                logger.error(
+                    "交接工单转接状态更新失败: case=%s msg_id=%s err=%s",
+                    case_id, msg.msg_id, exc,
+                )
+
+        notification_status = "disabled"
         try:
-            if handoff.get("auto_notify") and handoff.get("notify_webhook") and hasattr(adapter, "notify_human"):
-                await adapter.notify_human(msg, reply, handoff["notify_webhook"])
+            if handoff.get("auto_notify") and handoff.get("notify_webhook"):
+                if hasattr(adapter, "notify_human"):
+                    await adapter.notify_human(msg, reply, handoff["notify_webhook"])
+                    notification_status = "success"
+                else:
+                    notification_status = "unsupported"
         except Exception as exc:
+            notification_status = "failed"
             logger.error("人工通知失败(不重发用户回复): msg_id=%s err=%s", msg.msg_id, exc)
+        if case_id:
+            try:
+                self.operations.update_case_delivery(
+                    case_id, notification_status=notification_status
+                )
+            except Exception as exc:
+                logger.error(
+                    "交接工单通知状态更新失败: case=%s msg_id=%s err=%s",
+                    case_id, msg.msg_id, exc,
+                )
 
         await self._enrich_customer(msg, adapter)
+        if case_id and msg.customer_name:
+            try:
+                self.operations.update_case_customer(case_id, msg.customer_name)
+            except Exception as exc:
+                logger.error(
+                    "交接工单客户信息更新失败: case=%s msg_id=%s err=%s",
+                    case_id, msg.msg_id, exc,
+                )
+
+        record_ref: Any = None
         try:
-            await self.storage.save_qa(msg, reply)
+            save_qa = self.storage.save_qa
+            if "adapter_name" in inspect.signature(save_qa).parameters:
+                record_ref = await save_qa(msg, reply, adapter_name=adapter_name)
+            else:
+                record_ref = await save_qa(msg, reply)
         except Exception as exc:
             logger.error("飞书写入失败: msg_id=%s err=%s", msg.msg_id, exc)
+
+        if hasattr(self.agent, "enrich_metadata"):
+            try:
+                async with self._metadata_limit:
+                    reply.meta = await self.agent.enrich_metadata(msg, reply)
+                if record_ref and hasattr(self.storage, "update_qa_metadata"):
+                    await self.storage.update_qa_metadata(record_ref, reply)
+            except Exception as exc:
+                logger.error("异步画像处理失败(不影响用户回复): msg_id=%s err=%s", msg.msg_id, exc)
         if hasattr(self.storage, "remember_customer_profile"):
-            self.storage.remember_customer_profile(msg.user_id, reply)
+            self.storage.remember_customer_profile(customer_key, reply)
 
         upgrade = cfg.get("upgrade", {}) or {}
         if not upgrade.get("enabled") or not hasattr(adapter, "upgrade_service"):

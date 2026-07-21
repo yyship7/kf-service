@@ -163,7 +163,7 @@ class WeComKfAdapter:
                         msg_id=msg_id,
                         session_id=m["external_userid"],
                         user_id=m["external_userid"],
-                        platform=Platform.WECOM_SHOP_KF,  # 企业微信客服多场景统一标识
+                        platform=Platform.WECOM_KF,
                         msg_type=MsgType.TEXT,
                         content=m.get("text", {}).get("content", ""),
                         timestamp=int(m.get("send_time", time.time())) * 1000,

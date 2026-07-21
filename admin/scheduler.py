@@ -307,75 +307,31 @@ async def _execute_campaign(task: dict) -> dict:
             if is_match:
                 matched.append(c)
 
-    # 限制 200 人
+    # 限制 200 人，并使用渠道命名空间客户标识
     matched = matched[:200]
-    user_ids = [c["user_id"] for c in matched]
+    customer_keys = [
+        customer.get("customer_key")
+        or f"{customer.get('adapter_name', 'official_kf')}:{customer.get('user_id', '')}"
+        for customer in matched
+        if customer.get("customer_key") or customer.get("user_id")
+    ]
 
-    if not user_ids:
+    if not customer_keys:
         return {"total": 0, "success": 0, "skipped": 0, "failed": 0, "error": "无匹配客户"}
 
-    # 去重
-    dedup_hours = task.get("dedup_hours", 24)
-    dedup_set: set[str] = set()
-    if dedup_hours > 0:
-        try:
-            rows = await storage.list_records(page_size=500, max_pages=3)
-            cutoff = int((time.time() - dedup_hours * 3600) * 1000)
-            for r in rows:
-                if r.get("question") == "【营销推广】" and r.get("time") and r["time"] >= cutoff:
-                    dedup_set.add(r.get("user_id", ""))
-        except Exception as e:
-            logger.warning("去重检查失败(非致命): %s", e)
-
-    # 逐个发送
-    interval_sec = task.get("interval_sec", 2)
-    success_count = 0
-    skip_count = 0
-    fail_count = 0
-
-    for uid in user_ids:
-        if uid in dedup_set:
-            skip_count += 1
-            continue
-        nickname = ""
-        avatar = ""
-        gender = 0
-        remark = ""
-        tags = []
-        if hasattr(adapter, "get_full_customer_info"):
-            try:
-                info = await adapter.get_full_customer_info(uid)
-                nickname = info.get("nickname", "")
-                avatar = info.get("avatar", "")
-                gender = info.get("gender", 0)
-                remark = info.get("remark", "")
-                tags = info.get("tags", [])
-            except Exception:
-                pass
-        try:
-            ok = await adapter.send_text(uid, task["content"])
-            if ok:
-                success_count += 1
-                if hasattr(storage, "save_campaign_message"):
-                    try:
-                        await storage.save_campaign_message(uid, task["content"], nickname, avatar, gender, remark, tags)
-                    except Exception as e:
-                        logger.warning("营销推广写入飞书失败: user=%s err=%s", uid, e)
-            else:
-                fail_count += 1
-        except Exception as e:
-            fail_count += 1
-            logger.warning("定时任务发送失败: user=%s err=%s", uid, e)
-        if interval_sec > 0:
-            await asyncio.sleep(interval_sec)
-
-    result = {
-        "total": len(user_ids),
-        "success": success_count,
-        "skipped": skip_count,
-        "failed": fail_count,
-        "executed_at": datetime.now().isoformat(),
-    }
-    logger.info("定时任务执行完成: id=%s 成功%d 跳过%d 失败%d",
-                task["id"], success_count, skip_count, fail_count)
+    # 即时与定时发送共用同一实现，保证渠道路由、去重和飞书留痕口径一致
+    from admin.api import CampaignSendReq, _campaign_send_impl
+    request = CampaignSendReq(
+        content=task["content"],
+        user_ids=customer_keys,
+        interval_sec=task.get("interval_sec", 2),
+        dedup_hours=task.get("dedup_hours", 24),
+    )
+    result = await _campaign_send_impl(request)
+    result["executed_at"] = datetime.now().isoformat()
+    logger.info(
+        "定时任务执行完成: id=%s 成功%d 跳过%d 失败%d",
+        task["id"], result.get("success", 0), result.get("skipped", 0),
+        result.get("failed", 0),
+    )
     return result

@@ -178,7 +178,7 @@ class WxShopKfAdapter:
                 msg_id=msg_id,
                 session_id=from_user,  # openid 即会话 ID
                 user_id=from_user,
-                platform=Platform.WECOM_SHOP_KF,
+                platform=Platform.WX_SHOP_KF,
                 msg_type=mtype,
                 content=content,
                 timestamp=create_time * 1000,
@@ -204,7 +204,7 @@ class WxShopKfAdapter:
             msg_id=msg_id,
             session_id=from_user,
             user_id=from_user,
-            platform=Platform.WECOM_SHOP_KF,
+            platform=Platform.WX_SHOP_KF,
             msg_type=mtype,
             content=content,
             timestamp=create_time * 1000,

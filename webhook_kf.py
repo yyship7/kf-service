@@ -247,15 +247,36 @@ async def health():
     else:
         checks["feishu"] = "skipped"
 
-    # 微信 token 有效性
-    try:
-        await _adapter.get_access_token()
-        checks["wechat"] = "ok"
-    except Exception:
-        checks["wechat"] = "error"
+    # 逐一探测所有已启用客服渠道，避免主渠道正常掩盖次渠道故障
+    async def check_channel(name: str, adapter):
+        try:
+            await asyncio.wait_for(adapter.get_access_token(), timeout=8.0)
+            return name, "ok"
+        except Exception as exc:
+            logger.warning("渠道健康检查失败: adapter=%s err=%s", name, exc)
+            return name, "error"
 
-    # 任一关键依赖异常则整体 degraded
-    if any(v == "error" for v in checks.values()):
+    channel_results = await asyncio.gather(*(
+        check_channel(name, adapter) for name, adapter in _adapters.items()
+    ))
+    checks["channels"] = {
+        name: {
+            "status": status,
+            "label": {
+                "official_kf": "公众号客服",
+                "wecom_kf": "企业微信客服",
+                "wx_shop_kf": "微信小店客服",
+            }.get(name, name),
+        }
+        for name, status in channel_results
+    }
+    checks["wechat"] = (
+        "ok" if channel_results and all(status == "ok" for _, status in channel_results)
+        else "error"
+    )
+
+    # 任一关键依赖或已启用渠道异常则整体 degraded
+    if checks.get("feishu") == "error" or checks.get("wechat") == "error":
         checks["status"] = "degraded"
     return checks
 

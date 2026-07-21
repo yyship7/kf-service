@@ -14,7 +14,9 @@ fastapi>=0.110,<1.0     # webhook 服务
 uvicorn>=0.29,<1.0      # ASGI 服务器
 python-multipart>=0.0.6,<1.0  # 文件上传支持
 pycryptodome>=3.20,<4.0 # 企业微信回调 AES 加解密
-openpyxl>=3.1,<4.0      # 读写 xlsx（指标表）
+openpyxl>=3.1,<4.0      # 读写 xlsx（指标表/知识库 Excel 抽取）
+pypdf>=5.0,<6.0        # 知识库 PDF 文本抽取
+python-docx>=1.1,<2.0  # 知识库 Word(.docx) 文本与表格抽取
 
 # 数据分析（指标脚本 value_metrics.py）
 pandas>=2.0,<3.0
