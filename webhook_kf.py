@@ -259,23 +259,36 @@ async def health():
     channel_results = await asyncio.gather(*(
         check_channel(name, adapter) for name, adapter in _adapters.items()
     ))
+    active_statuses = dict(channel_results)
+    labels = {
+        "official_account": "公众号客服",
+        "official_kf": "企业微信客服",
+        "wecom_kf": "企业微信客服（附加通道）",
+        "wx_shop_kf": "微信小店客服",
+    }
+    display_names = ["official_account", "official_kf"]
+    if "wecom_kf" in active_statuses:
+        display_names.append("wecom_kf")
+    display_names.append("wx_shop_kf")
+    display_names.extend(
+        name for name in active_statuses if name not in display_names
+    )
     checks["channels"] = {
         name: {
-            "status": status,
-            "label": {
-                "official_kf": "公众号客服",
-                "wecom_kf": "企业微信客服",
-                "wx_shop_kf": "微信小店客服",
-            }.get(name, name),
+            "status": active_statuses.get(name, "not_configured"),
+            "label": labels.get(name, name),
+            "enabled": name in active_statuses,
         }
-        for name, status in channel_results
+        for name in display_names
     }
-    checks["wechat"] = (
-        "ok" if channel_results and all(status == "ok" for _, status in channel_results)
-        else "error"
-    )
+    if not channel_results:
+        checks["wechat"] = "not_configured"
+    elif all(status == "ok" for _, status in channel_results):
+        checks["wechat"] = "ok"
+    else:
+        checks["wechat"] = "error"
 
-    # 任一关键依赖或已启用渠道异常则整体 degraded
+    # 只有关键依赖或已启用渠道异常才整体 degraded；未接入渠道是正常状态
     if checks.get("feishu") == "error" or checks.get("wechat") == "error":
         checks["status"] = "degraded"
     return checks

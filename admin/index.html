@@ -140,7 +140,9 @@
                  padding: 16px; text-align: center; }
   .status-dot { width: 10px; height: 10px; border-radius: 50%; margin: 0 auto 8px; }
   .status-dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(74,222,128,.4); }
+  .status-dot.warn { background: var(--orange); box-shadow: 0 0 8px rgba(251,191,36,.35); }
   .status-dot.err { background: var(--red); box-shadow: 0 0 8px rgba(248,113,113,.4); }
+  .status-dot.idle { background: var(--text-dim); box-shadow: none; opacity: .7; }
   .status-name { font-size: 13px; font-weight: 500; }
   .status-val { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
 
@@ -676,23 +678,30 @@ async function loadOverview(){
 }
 
 function renderStatus(elId, h){
+  const systemState = h.status === 'ok' ? 'ok' : h.status === 'degraded' ? 'warn' : h.status ? 'err' : 'idle';
+  const dependencyItem = (name, status, okText) => {
+    if(status === 'ok') return {name, state:'ok', val:okText};
+    if(['not_configured','disabled','skipped'].includes(status)) return {name, state:'idle', val:'未接入'};
+    if(status === 'fallback') return {name, state:'warn', val:'使用备用配置'};
+    return {name, state:'err', val:'异常'};
+  };
   const items = [
-    {name:'系统', ok:h.status==='ok', val:h.status==='ok'?'正常':h.status==='degraded'?'部分异常':(h.status||'未知')},
-    {name:'LLM', ok:h.llm==='ok', val:h.llm==='ok'?'正常':'异常'},
-    {name:'飞书', ok:h.feishu==='ok', val:h.feishu==='ok'?'已连接':'异常'},
+    {name:'系统', state:systemState, val:h.status==='ok'?'正常':h.status==='degraded'?'部分功能异常':(h.status||'未知')},
+    dependencyItem('LLM', h.llm, '正常'),
+    dependencyItem('飞书', h.feishu, '已连接'),
   ];
   const channels = Object.entries(h.channels || {});
   if(channels.length){
-    channels.forEach(([name, info])=>items.push({
-      name:info.label || name,
-      ok:info.status === 'ok',
-      val:info.status === 'ok' ? '已连接' : (info.error || '异常'),
-    }));
+    channels.forEach(([name, info])=>{
+      const item = dependencyItem(info.label || name, info.status, '已连接');
+      if(info.error && item.state === 'err') item.val = info.error;
+      items.push(item);
+    });
   }else{
-    items.push({name:'微信渠道', ok:h.wechat==='ok', val:h.wechat==='ok'?'已连接':'异常'});
+    items.push(dependencyItem('微信渠道', h.wechat, '已连接'));
   }
   $(elId).innerHTML = items.map(s=>
-    `<div class="status-item"><div class="status-dot ${s.ok?'ok':'err'}"></div><div class="status-name">${escapeHtml(s.name)}</div><div class="status-val">${escapeHtml(s.val)}</div></div>`
+    `<div class="status-item"><div class="status-dot ${s.state}"></div><div class="status-name">${escapeHtml(s.name)}</div><div class="status-val">${escapeHtml(s.val)}</div></div>`
   ).join('');
 }
 
@@ -729,7 +738,7 @@ function renderMonitorOverview(status, alerts){
   const s = status.status || 'unknown';
   const badgeMap = {
     'ok': {cls:'ok', icon:'✅', text:'监控正常'},
-    'degraded': {cls:'warn', icon:'⚠️', text:'依赖降级'},
+    'degraded': {cls:'warn', icon:'⚠️', text:'部分功能异常'},
     'down': {cls:'err', icon:'❌', text:'服务宕机'},
     'critical': {cls:'err', icon:'🚨', text:'重启超限'},
     'recovered': {cls:'info', icon:'🔄', text:'已自动恢复'},
@@ -742,11 +751,12 @@ function renderMonitorOverview(status, alerts){
     ? `服务运行自 ${status.uptime_since}` : '';
   $('monitor-meta').textContent = `上次检查: ${status.last_check} · 今日重启 ${status.restarts_today||0} 次 · ${uptime}`;
   $('monitor-last-check').textContent = `· ${status.last_check || '—'}`;
-  // 最近告警（最多3条）
-  const recentAlerts = (alerts || []).slice(0, 3);
+  // 概览只展示当前仍生效的告警；完整历史保留在“系统状态”详情页
+  const hasActiveAlert = ['degraded', 'down', 'critical'].includes(s);
+  const recentAlerts = hasActiveAlert ? (alerts || []).slice(0, 3) : [];
   const miniBox = $('monitor-alerts-mini');
   if(recentAlerts.length === 0){
-    miniBox.innerHTML = '<p class="hint" style="margin-top:8px">暂无告警记录</p>';
+    miniBox.innerHTML = '<p class="hint" style="margin-top:8px">当前无告警</p>';
   } else {
     miniBox.innerHTML = '<div style="margin-top:8px;font-size:12px;color:var(--text-dim);margin-bottom:4px">最近告警</div>' +
       recentAlerts.map(a=>`<div class="alert-mini-item">

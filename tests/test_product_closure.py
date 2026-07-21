@@ -707,8 +707,46 @@ def test_health_reports_each_enabled_channel(monkeypatch):
 
     result = asyncio.run(webhook_kf.health())
 
+    assert result["channels"]["official_account"]["status"] == "not_configured"
     assert result["channels"]["official_kf"]["status"] == "ok"
+    assert result["channels"]["official_kf"]["label"] == "企业微信客服"
     assert result["channels"]["wecom_kf"]["status"] == "error"
     assert result["channels"]["wx_shop_kf"]["status"] == "ok"
     assert result["wechat"] == "error"
     assert result["status"] == "degraded"
+
+
+def test_unconfigured_channels_do_not_degrade_health(monkeypatch):
+    import agent.impl as agent_impl
+    import webhook_kf
+
+    class HealthyStorage:
+        async def check_health(self):
+            return True
+
+    class HealthAdapter:
+        async def get_access_token(self):
+            return "token"
+
+    monkeypatch.setattr(
+        agent_impl,
+        "MODEL_REGISTRY",
+        {
+            "deepseek-chat": {"api_key": "key"},
+            "deepseek-v4-flash": {"api_key": ""},
+            "hy3": {"api_key": ""},
+        },
+    )
+    monkeypatch.setattr(
+        webhook_kf, "load_config", lambda: {"agent": {"model": "deepseek-chat"}}
+    )
+    monkeypatch.setattr(webhook_kf, "_storage", HealthyStorage())
+    monkeypatch.setattr(webhook_kf, "_adapters", {"official_kf": HealthAdapter()})
+
+    result = asyncio.run(webhook_kf.health())
+
+    assert result["status"] == "ok"
+    assert result["wechat"] == "ok"
+    assert result["channels"]["official_kf"]["status"] == "ok"
+    assert result["channels"]["official_account"]["status"] == "not_configured"
+    assert result["channels"]["wx_shop_kf"]["status"] == "not_configured"

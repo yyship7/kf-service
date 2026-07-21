@@ -18,12 +18,11 @@
 
 与 official_kf.py 的区别：
   official_kf.py 和本文件 wecom_kf.py 都对接同一个企业微信客服 API。
-  区别在于 official_kf 是当前已运行的公众号客服适配器（Platform.OFFICIAL_KF），
-  而 wecom_kf 是新增的"多场景统一入口"适配器（Platform.WECOM_KF），
-  用于区分不同来源的消息和统计，两者可以并行运行。
+  official_kf 是当前生产主通道的历史内部标识（对外统一显示“企业微信客服”），
+  wecom_kf 是可选的附加客服账号通道，用于多账号隔离消息和统计。
+  两者仅在确实配置了两套完整客服凭据时并行运行。
 
-如果你只有一个企业微信客服账号，用 official_kf 即可。
-如果你需要区分"公众号客服"和"小店/视频号客服"两个来源，可以同时运行两个适配器。
+如果只有一个企业微信客服账号，只使用 official_kf 主通道即可。
 
 环境变量：
   WECOM_KF_CORP_ID       — 企业ID

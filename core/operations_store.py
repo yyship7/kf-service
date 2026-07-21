@@ -13,8 +13,8 @@ from core.models import StandardMessage, StandardReply
 _DB_PATH = Path(__file__).parent.parent / ".message_queue.db"
 
 PLATFORM_LABELS = {
-    "official_kf": "公众号客服",
-    "wecom_kf": "企业微信客服",
+    "official_kf": "企业微信客服",
+    "wecom_kf": "企业微信客服（附加通道）",
     "wx_shop_kf": "微信小店客服",
     "mock": "测试渠道",
 }

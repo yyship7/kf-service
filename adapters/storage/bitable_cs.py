@@ -461,12 +461,15 @@ class BitableCSStorage:
         for customer_key, msgs in groups.items():
             msgs.sort(key=lambda x: x.get("time") or 0)
             first = msgs[-1]
+            adapter_name = first.get("adapter_name", "official_kf")
             customer = {
                 "customer_key": customer_key,
                 "user_id": first.get("user_id", ""),
-                "adapter_name": first.get("adapter_name", "official_kf"),
-                "platform": first.get("adapter_name", "official_kf"),
-                "platform_label": first.get("platform_label", "公众号客服"),
+                "adapter_name": adapter_name,
+                "platform": adapter_name,
+                "platform_label": PLATFORM_LABELS.get(
+                    adapter_name, first.get("platform_label", adapter_name)
+                ),
                 "nickname": first.get("customer_name", ""),
                 "avatar": first.get("customer_avatar", ""),
                 "gender": first.get("customer_gender", ""),

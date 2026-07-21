@@ -211,6 +211,23 @@ def test_app_context_is_reused(monkeypatch):
     reset_app_context()
 
 
+def test_incomplete_optional_channel_credentials_are_not_enabled(monkeypatch):
+    reset_app_context()
+    monkeypatch.setenv("WECOM_KF_SECRET", "stale-secret")
+    monkeypatch.setenv("WECOM_KF_OPEN_KFID", "stale-kfid")
+    monkeypatch.setenv("WECOM_KF_CALLBACK_TOKEN", "stale-token")
+    monkeypatch.setenv("WECOM_KF_CALLBACK_AESKEY", "not-a-43-character-key")
+    monkeypatch.setenv("WX_SHOP_APPID", "stale-appid")
+    monkeypatch.setenv("WX_SHOP_APPSECRET", "stale-secret")
+    monkeypatch.setenv("WX_SHOP_CALLBACK_TOKEN", "stale-token")
+    monkeypatch.setenv("WX_SHOP_CALLBACK_AESKEY", "not-a-43-character-key")
+
+    context = build_app_context()
+
+    assert set(context["adapters"]) == {"official_kf"}
+    reset_app_context()
+
+
 def test_history_write_failure_does_not_resend_delivered_reply(tmp_path, monkeypatch):
     async def run():
         db_path = tmp_path / "queue.db"
