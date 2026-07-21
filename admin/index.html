@@ -387,6 +387,14 @@
             <label class="switch"><input type="checkbox" id="a-search"><span class="slider"></span></label>
             <label>启用联网搜索 <span class="hint">仅当用户明确要求联网/搜索时调用，普通客服问答不触发</span></label>
           </div>
+          <hr style="border:none;border-top:1px solid rgba(99,179,237,.08);margin:20px 0">
+          <h2>拟人化回复编排</h2>
+          <div class="row">
+            <div><label>消息收拢窗口（秒） <span class="hint">等待客户连续补充信息后统一回答</span></label><input type="number" id="a-coalesce" step="0.1" min="0" max="10" value="1.2"></div>
+            <div><label>发送方式</label><select id="a-delivery-mode"><option value="merge">合并为一条回复</option><option value="split">按自然段分条回复</option></select></div>
+          </div>
+          <label>分条发送间隔（秒） <span class="hint">仅分条回复时生效</span></label>
+          <input type="number" id="a-split-interval" step="0.05" min="0" max="5" value="0.35">
           <div style="margin-top:20px"><button onclick="saveAgent()">保存 Agent 配置</button></div>
         </div>
       </div>
@@ -836,6 +844,9 @@ async function loadConfig(){
   $('a-prompt').value = c.agent.system_prompt||'';
   $('a-persona').value = c.agent.extra_persona||'';
   $('a-search').checked = !!c.agent.web_search_enabled;
+  $('a-coalesce').value = c.agent.message_coalesce_seconds ?? 1.2;
+  $('a-delivery-mode').value = c.agent.reply_delivery_mode||'merge';
+  $('a-split-interval').value = c.agent.reply_split_interval_seconds ?? 0.35;
   updatePromptCount();
   $('h-enabled').checked = !!c.handoff.enabled;
   $('h-type').value = c.handoff.contact_type||'微信号';
@@ -887,6 +898,9 @@ async function saveAgent(){
     system_prompt: $('a-prompt').value,
     extra_persona: $('a-persona').value,
     web_search_enabled: $('a-search').checked,
+    message_coalesce_seconds: parseFloat($('a-coalesce').value),
+    reply_delivery_mode: $('a-delivery-mode').value,
+    reply_split_interval_seconds: parseFloat($('a-split-interval').value),
   };
   try{ await api('/agent',{method:'PUT',body:JSON.stringify(body)});
     toast('已保存，立即生效'); await loadConfig(); }catch(e){ toast(e.message,false); }

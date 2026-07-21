@@ -34,6 +34,9 @@ _DEFAULTS: Dict[str, Any] = {
         "system_prompt": "",            # 管理页可编辑的完整 system prompt（为空则用 prompts/system.txt）
         "extra_persona": "",            # 追加到 system prompt 后的自定义人设（向后兼容）
         "web_search_enabled": False,    # 是否启用 agent-reach 联网搜索（知识库没有答案时搜索互联网）
+        "message_coalesce_seconds": 1.2, # 收拢同一客户连续补发消息的等待窗口
+        "reply_delivery_mode": "merge", # merge=整段发送；split=按自然段分条发送
+        "reply_split_interval_seconds": 0.35, # 分条发送之间的自然停顿
     },
     "handoff": {
         "enabled": True,

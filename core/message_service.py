@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -82,6 +83,28 @@ class ReliableMessageService:
                 conn.execute("DROP TABLE inbox_legacy")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_ready ON inbox(status, available_at)")
             conn.execute("UPDATE inbox SET status='pending' WHERE status='processing'")
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS reply_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    adapter_name TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    row_ids TEXT NOT NULL,
+                    message_payload TEXT NOT NULL,
+                    reply_payload TEXT NOT NULL,
+                    parts_payload TEXT NOT NULL,
+                    next_part INTEGER NOT NULL DEFAULT 0,
+                    interval_seconds REAL NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending', 'completed', 'failed')),
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )"""
+            )
+            conn.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS idx_reply_delivery_active_session
+                   ON reply_deliveries(adapter_name, session_id)
+                   WHERE status='pending'"""
+            )
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS callback_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -327,66 +350,345 @@ class ReliableMessageService:
 
     async def _process_row(self, row: sqlite3.Row) -> None:
         msg = StandardMessage.model_validate_json(row["payload"])
-        session_key = f"{row['adapter_name']}:{msg.session_id}"
+        adapter_name = row["adapter_name"]
+        row_id = int(row["id"])
+        session_key = f"{adapter_name}:{msg.session_id}"
         lock = self._session_locks.setdefault(session_key, asyncio.Lock())
         async with lock:
+            if self._inbox_status(row_id) != "processing":
+                return
+            batch_row_ids = [row_id]
             try:
-                await self._process_message(msg, row["adapter_name"], float(row["created_at"]))
+                active_delivery = self._load_active_delivery(adapter_name, msg.session_id)
+                if active_delivery:
+                    active_row_ids = self._delivery_row_ids(active_delivery)
+                    retry_at = self._delivery_available_at(active_delivery)
+                    if row_id not in active_row_ids and retry_at > time.time():
+                        self._defer_processing_row(row_id, retry_at)
+                        logger.info(
+                            "同会话旧回复仍在退避，新消息顺延处理: session=%s retry_at=%.3f",
+                            msg.session_id, retry_at,
+                        )
+                        return
+                    batch_row_ids[:] = active_row_ids
+                    await self._resume_delivery(
+                        active_delivery, adapter_name, float(row["created_at"])
+                    )
+                    if row_id in active_row_ids or self._inbox_status(row_id) != "processing":
+                        return
+                    batch_row_ids[:] = [row_id]
+                await self._process_message(
+                    msg, adapter_name, float(row["created_at"]), row_id,
+                    batch_row_ids,
+                )
             except Exception as exc:
-                attempts = int(row["attempts"]) + 1
-                delay = min(300, 2 ** min(attempts, 8))
+                affected, failed = self._release_session_messages(
+                    adapter_name, msg.session_id, batch_row_ids, str(exc)
+                )
+                logger.error(
+                    "消息处理失败，批次将%s: msg_id=%s rows=%d err=%s",
+                    "终止" if failed else "重试", msg.msg_id, affected, exc,
+                )
+
+    def _inbox_status(self, row_id: int) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT status FROM inbox WHERE id=?", (row_id,)).fetchone()
+        return row["status"] if row else None
+
+    def _release_session_messages(
+        self, adapter_name: str, session_id: str,
+        batch_row_ids: list[int], error: str,
+    ) -> tuple[int, int]:
+        """批次失败时只增加实际处理消息的次数，其余同会话消息顺延。"""
+        now = time.time()
+        batch_ids = set(batch_row_ids)
+        with self._connect() as conn:
+            candidates = conn.execute(
+                """SELECT id, payload, status, attempts, available_at FROM inbox
+                   WHERE adapter_name=? AND status IN ('pending', 'processing')""",
+                (adapter_name,),
+            ).fetchall()
+            session_rows = [
+                candidate for candidate in candidates
+                if StandardMessage.model_validate_json(candidate["payload"]).session_id == session_id
+            ]
+            batch_rows = [
+                candidate for candidate in session_rows
+                if int(candidate["id"]) in batch_ids
+            ]
+            failed_ids: set[int] = set()
+            updates = []
+            retry_at = now
+            for candidate in batch_rows:
+                attempts = int(candidate["attempts"]) + 1
                 status = "failed" if attempts >= 8 else "pending"
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE inbox SET status=?, attempts=?, available_at=?, updated_at=?, last_error=? WHERE id=?",
-                        (status, attempts, time.time() + delay, time.time(), str(exc)[:1000], row["id"]),
-                    )
-                logger.error("消息处理失败，将%s: msg_id=%s attempts=%d err=%s", "终止" if status == "failed" else "重试", msg.msg_id, attempts, exc)
-            else:
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE inbox SET status='done', updated_at=?, last_error=NULL WHERE id=?",
-                        (time.time(), row["id"]),
-                    )
+                if status == "failed":
+                    failed_ids.add(int(candidate["id"]))
+                    available_at = now
+                else:
+                    available_at = now + min(300, 2 ** min(attempts, 8))
+                    retry_at = max(retry_at, available_at)
+                updates.append((
+                    status, attempts, available_at, now,
+                    error[:1000], int(candidate["id"]),
+                ))
+            if updates:
+                conn.executemany(
+                    """UPDATE inbox SET status=?, attempts=?, available_at=?,
+                       updated_at=?, last_error=? WHERE id=?""",
+                    updates,
+                )
 
-    async def _process_message(self, msg: StandardMessage, adapter_name: str, queued_at: float) -> None:
-        started = time.perf_counter()
-        adapter = self.adapters[adapter_name]
-        customer_key = make_customer_key(adapter_name, msg.user_id)
-        msg.conversation_history = self._load_history(adapter_name, msg.session_id)
-        if hasattr(self.storage, "get_cached_customer_profile"):
-            try:
-                profile = self.storage.get_cached_customer_profile(customer_key)
-                if profile:
-                    msg.customer_profile = profile
-            except Exception as exc:
-                logger.warning("读取客户画像缓存失败: customer=%s err=%s", customer_key, exc)
+            deferred_rows = [
+                candidate for candidate in session_rows
+                if int(candidate["id"]) not in batch_ids
+            ]
+            if deferred_rows:
+                conn.executemany(
+                    """UPDATE inbox SET status='pending', available_at=?, updated_at=?
+                       WHERE id=? AND status IN ('pending', 'processing')""",
+                    [
+                        (
+                            max(retry_at, float(candidate["available_at"])),
+                            now, int(candidate["id"]),
+                        )
+                        for candidate in deferred_rows
+                    ],
+                )
 
-        llm_started = time.perf_counter()
-        async with self._llm_limit:
-            reply = await self.agent.handle(msg)
-        llm_ms = int((time.perf_counter() - llm_started) * 1000)
+            deliveries = conn.execute(
+                """SELECT id, row_ids FROM reply_deliveries
+                   WHERE adapter_name=? AND session_id=? AND status='pending'""",
+                (adapter_name, session_id),
+            ).fetchall()
+            for delivery in deliveries:
+                delivery_ids = set(self._delivery_row_ids(delivery))
+                if not (delivery_ids & failed_ids):
+                    continue
+                conn.execute(
+                    "UPDATE reply_deliveries SET status='failed', updated_at=? WHERE id=?",
+                    (now, delivery["id"]),
+                )
+                conn.executemany(
+                    """UPDATE inbox SET status='failed', attempts=MAX(attempts, 8),
+                       updated_at=?, last_error=? WHERE id=? AND status!='done'""",
+                    [(now, error[:1000], item_id) for item_id in delivery_ids],
+                )
+                failed_ids.update(delivery_ids)
+        if deferred_rows:
+            self._inbox_wakeup.set()
+        return len(batch_rows), len(failed_ids)
 
+    @staticmethod
+    def _message_coalesce_seconds() -> float:
+        from admin.config_store import load_config
+        try:
+            return max(0.0, min(10.0, float((load_config().get("agent", {}) or {}).get("message_coalesce_seconds", 1.2))))
+        except (TypeError, ValueError):
+            return 1.2
+
+    def _collect_session_messages(
+        self, adapter_name: str, session_id: str, primary_row_id: int
+    ) -> list[tuple[int, StandardMessage]]:
+        """领取同一会话尚未完成的连续消息，交给一次回答统一处理。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT id, payload, status FROM inbox
+                   WHERE adapter_name=?
+                     AND (status='processing' OR (status='pending' AND available_at<=?))
+                   ORDER BY created_at, id""",
+                (adapter_name, time.time()),
+            ).fetchall()
+            selected: list[tuple[int, StandardMessage]] = []
+            for candidate in rows:
+                candidate_msg = StandardMessage.model_validate_json(candidate["payload"])
+                if candidate_msg.session_id == session_id:
+                    selected.append((int(candidate["id"]), candidate_msg))
+            if not any(item_id == primary_row_id for item_id, _ in selected):
+                primary = conn.execute("SELECT id, payload FROM inbox WHERE id=?", (primary_row_id,)).fetchone()
+                if primary:
+                    selected.append((int(primary["id"]), StandardMessage.model_validate_json(primary["payload"])))
+            selected.sort(key=lambda item: (item[1].timestamp, item[0]))
+            claimed_ids = [item_id for item_id, _ in selected if item_id != primary_row_id]
+            if claimed_ids:
+                conn.executemany(
+                    "UPDATE inbox SET status='processing', updated_at=? WHERE id=? AND status='pending'",
+                    [(time.time(), item_id) for item_id in claimed_ids],
+                )
+        return selected
+
+    def _release_claimed_rows(self, row_ids: list[int]) -> None:
+        if not row_ids:
+            return
+        now = time.time()
+        with self._connect() as conn:
+            conn.executemany(
+                """UPDATE inbox SET status='pending', available_at=?, updated_at=?
+                   WHERE id=? AND status='processing'""",
+                [(now, now, row_id) for row_id in row_ids],
+            )
+        self._inbox_wakeup.set()
+
+    @staticmethod
+    def _merge_messages(messages: list[tuple[int, StandardMessage]]) -> StandardMessage:
+        """保留最新消息载体，正文按客户原始发送顺序合并。"""
+        merged = messages[-1][1].model_copy(deep=True)
+        merged.content = "\n".join(item.content.strip() for _, item in messages if item.content.strip())
+        return merged
+
+    @staticmethod
+    def _split_reply_content(content: str) -> list[str]:
+        """优先按自然段分条，避免把一句话或列表项机械拆散。"""
+        parts = [part.strip() for part in content.splitlines() if part.strip()]
+        return parts if len(parts) > 1 else [content]
+
+    @classmethod
+    def _reply_delivery_plan(cls, reply: StandardReply) -> tuple[list[str], float]:
+        from admin.config_store import load_config
+        cfg = load_config().get("agent", {}) or {}
+        mode = cfg.get("reply_delivery_mode", "merge")
+        try:
+            interval = max(0.0, min(5.0, float(cfg.get("reply_split_interval_seconds", 0.35))))
+        except (TypeError, ValueError):
+            interval = 0.35
+        contents = cls._split_reply_content(reply.content) if mode == "split" else [reply.content]
+        return contents, interval
+
+    async def _send_content(
+        self, adapter_name: str, adapter: Any, reply: StandardReply, content: str
+    ) -> None:
+        outgoing = reply.model_copy(update={"content": content})
         result = None
-        send_started = time.perf_counter()
         for attempt in range(3):
-            result = await self._rate_limited_send(adapter_name, adapter, reply)
+            result = await self._rate_limited_send(adapter_name, adapter, outgoing)
             if result.ok:
-                break
+                return
             if attempt < 2:
                 await asyncio.sleep(2 ** attempt)
-        if not result or not result.ok:
-            raise RuntimeError(f"平台发送失败: {getattr(result, 'error', 'unknown')}")
+        raise RuntimeError(f"平台发送失败: {getattr(result, 'error', 'unknown')}")
 
-        try:
-            self._save_history(adapter_name, msg, reply)
-        except Exception as exc:
-            logger.error(
-                "会话历史写入失败(不重发用户回复): msg_id=%s err=%s",
-                msg.msg_id, exc,
+    async def _send_reply(self, adapter_name: str, adapter: Any, reply: StandardReply) -> None:
+        contents, interval = self._reply_delivery_plan(reply)
+        for index, content in enumerate(contents):
+            await self._send_content(adapter_name, adapter, reply, content)
+            if index < len(contents) - 1 and interval:
+                await asyncio.sleep(interval)
+
+    @staticmethod
+    def _delivery_row_ids(delivery: sqlite3.Row) -> list[int]:
+        return [int(item) for item in json.loads(delivery["row_ids"])]
+
+    def _load_active_delivery(
+        self, adapter_name: str, session_id: str
+    ) -> sqlite3.Row | None:
+        with self._connect() as conn:
+            return conn.execute(
+                """SELECT * FROM reply_deliveries
+                   WHERE adapter_name=? AND session_id=? AND status='pending'
+                   ORDER BY id LIMIT 1""",
+                (adapter_name, session_id),
+            ).fetchone()
+
+    def _delivery_available_at(self, delivery: sqlite3.Row) -> float:
+        row_ids = self._delivery_row_ids(delivery)
+        placeholders = ",".join("?" for _ in row_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT status, available_at FROM inbox WHERE id IN ({placeholders})",
+                row_ids,
+            ).fetchall()
+        if any(row["status"] == "processing" for row in rows):
+            return 0.0
+        pending_times = [
+            float(row["available_at"]) for row in rows if row["status"] == "pending"
+        ]
+        return min(pending_times) if pending_times else 0.0
+
+    def _defer_processing_row(self, row_id: int, available_at: float) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE inbox SET status='pending', available_at=?, updated_at=?
+                   WHERE id=? AND status='processing'""",
+                (available_at, time.time(), row_id),
             )
+        self._inbox_wakeup.set()
 
-        send_ms = int((time.perf_counter() - send_started) * 1000)
+    def _create_delivery(
+        self, adapter_name: str, msg: StandardMessage, reply: StandardReply,
+        row_ids: list[int],
+    ) -> sqlite3.Row:
+        parts, interval = self._reply_delivery_plan(reply)
+        now = time.time()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """INSERT INTO reply_deliveries
+                   (adapter_name, session_id, row_ids, message_payload, reply_payload,
+                    parts_payload, next_part, interval_seconds, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, ?)""",
+                (
+                    adapter_name, msg.session_id, json.dumps(row_ids),
+                    msg.model_dump_json(), reply.model_dump_json(),
+                    json.dumps(parts, ensure_ascii=False), interval, now, now,
+                ),
+            )
+            delivery_id = int(cursor.lastrowid)
+            return conn.execute(
+                "SELECT * FROM reply_deliveries WHERE id=?", (delivery_id,)
+            ).fetchone()
+
+    async def _send_delivery(self, delivery: sqlite3.Row, adapter_name: str) -> None:
+        adapter = self.adapters[adapter_name]
+        reply = StandardReply.model_validate_json(delivery["reply_payload"])
+        parts = [str(part) for part in json.loads(delivery["parts_payload"])]
+        next_part = max(0, min(int(delivery["next_part"]), len(parts)))
+        interval = max(0.0, min(5.0, float(delivery["interval_seconds"])))
+        for index in range(next_part, len(parts)):
+            await self._send_content(adapter_name, adapter, reply, parts[index])
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE reply_deliveries SET next_part=?, updated_at=? WHERE id=?",
+                    (index + 1, time.time(), delivery["id"]),
+                )
+            if index < len(parts) - 1 and interval:
+                await asyncio.sleep(interval)
+
+    def _complete_delivery(
+        self, delivery: sqlite3.Row
+    ) -> tuple[StandardMessage, StandardReply, list[int]]:
+        """原子保存上下文并完成队列，确保重启后不会重复发送已确认的回复。"""
+        msg = StandardMessage.model_validate_json(delivery["message_payload"])
+        reply = StandardReply.model_validate_json(delivery["reply_payload"])
+        row_ids = self._delivery_row_ids(delivery)
+        now = time.time()
+        with self._connect() as conn:
+            conn.executemany(
+                """INSERT OR IGNORE INTO conversation_history
+                   (adapter_name, session_id, msg_id, role, content, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    (delivery["adapter_name"], msg.session_id, msg.msg_id,
+                     "user", msg.content, now),
+                    (delivery["adapter_name"], msg.session_id, msg.msg_id,
+                     "assistant", reply.content, now + 0.000001),
+                ],
+            )
+            conn.executemany(
+                """UPDATE inbox SET status='done', updated_at=?, last_error=NULL
+                   WHERE id=?""",
+                [(now, row_id) for row_id in row_ids],
+            )
+            conn.execute(
+                """UPDATE reply_deliveries SET status='completed', updated_at=?
+                   WHERE id=?""",
+                (now, delivery["id"]),
+            )
+        return msg, reply, row_ids
+
+    def _record_sent_reply(
+        self, msg: StandardMessage, reply: StandardReply, adapter: Any,
+        adapter_name: str, queued_at: float, started: float,
+        llm_ms: int, send_ms: int,
+    ) -> None:
         total_ms = int((time.perf_counter() - started) * 1000)
         queue_wait_ms = max(0, int((time.time() - queued_at) * 1000) - total_ms)
         try:
@@ -401,6 +703,88 @@ class ReliableMessageService:
         self.spawn(
             self._post_process(msg, reply, adapter, adapter_name),
             f"post-process-{msg.msg_id}",
+        )
+
+    async def _resume_delivery(
+        self, delivery: sqlite3.Row, adapter_name: str, queued_at: float
+    ) -> None:
+        started = time.perf_counter()
+        send_started = time.perf_counter()
+        await self._send_delivery(delivery, adapter_name)
+        send_ms = int((time.perf_counter() - send_started) * 1000)
+        msg, reply, _ = self._complete_delivery(delivery)
+        self._record_sent_reply(
+            msg, reply, self.adapters[adapter_name], adapter_name,
+            queued_at, started, 0, send_ms,
+        )
+
+    async def _process_message(
+        self, msg: StandardMessage, adapter_name: str, queued_at: float,
+        row_id: int, batch_row_ids: list[int],
+    ) -> None:
+        """在首答和发送前均收拢同会话新消息，避免答复被客户补充信息打断。"""
+        started = time.perf_counter()
+        adapter = self.adapters[adapter_name]
+        if (wait_seconds := self._message_coalesce_seconds()) > 0:
+            await asyncio.sleep(wait_seconds)
+
+        batch = self._collect_session_messages(adapter_name, msg.session_id, row_id)
+        batch_row_ids[:] = [item_id for item_id, _ in batch]
+        msg = self._merge_messages(batch)
+        customer_key = make_customer_key(adapter_name, msg.user_id)
+        msg.conversation_history = self._load_history(adapter_name, msg.session_id)
+        customer_profile = None
+        if hasattr(self.storage, "get_cached_customer_profile"):
+            try:
+                customer_profile = self.storage.get_cached_customer_profile(customer_key)
+                if customer_profile:
+                    msg.customer_profile = customer_profile
+            except Exception as exc:
+                logger.warning("读取客户画像缓存失败: customer=%s err=%s", customer_key, exc)
+
+        llm_ms = 0
+        max_generations = 3
+        for generation in range(max_generations):
+            llm_started = time.perf_counter()
+            async with self._llm_limit:
+                reply = await self.agent.handle(msg)
+            llm_ms += int((time.perf_counter() - llm_started) * 1000)
+
+            latest_batch = self._collect_session_messages(adapter_name, msg.session_id, row_id)
+            latest_ids = [item_id for item_id, _ in latest_batch]
+            if latest_ids == batch_row_ids:
+                break
+            if generation == max_generations - 1:
+                existing_ids = set(batch_row_ids)
+                overflow_ids = [
+                    item_id for item_id in latest_ids if item_id not in existing_ids
+                ]
+                self._release_claimed_rows(overflow_ids)
+                logger.warning(
+                    "连续补充消息过多，本轮先回复已生成内容，新消息留待下一轮: session=%s pending=%d",
+                    msg.session_id, len(overflow_ids),
+                )
+                break
+            batch_row_ids[:] = latest_ids
+            msg = self._merge_messages(latest_batch)
+            msg.conversation_history = self._load_history(adapter_name, msg.session_id)
+            if customer_profile:
+                msg.customer_profile = customer_profile
+            logger.info(
+                "发送前收到客户补充消息，合并后重新生成: session=%s messages=%d",
+                msg.session_id, len(latest_ids),
+            )
+
+        delivery = self._create_delivery(
+            adapter_name, msg, reply, batch_row_ids
+        )
+        send_started = time.perf_counter()
+        await self._send_delivery(delivery, adapter_name)
+        send_ms = int((time.perf_counter() - send_started) * 1000)
+        completed_msg, completed_reply, _ = self._complete_delivery(delivery)
+        self._record_sent_reply(
+            completed_msg, completed_reply, adapter, adapter_name,
+            queued_at, started, llm_ms, send_ms,
         )
 
     async def _rate_limited_send(self, adapter_name: str, adapter: Any, reply: StandardReply):

@@ -100,6 +100,9 @@ class AgentCfg(BaseModel):
     system_prompt: str | None = Field(default=None, max_length=30000)
     extra_persona: str | None = Field(default=None, max_length=10000)
     web_search_enabled: bool | None = None
+    message_coalesce_seconds: float | None = Field(default=None, ge=0, le=10)
+    reply_delivery_mode: Literal["merge", "split"] | None = None
+    reply_split_interval_seconds: float | None = Field(default=None, ge=0, le=5)
 
 
 @router.put("/agent")
